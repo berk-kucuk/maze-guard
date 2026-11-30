@@ -141,7 +141,8 @@ class InProcessHelper(HelperClient):
         if not self._connected:
             return {"id": 0, "ok": False, "err": "helper not connected"}
 
-        async def authorized(_writer, what, action=helper_mod._POLKIT_ACTION):
+        async def authorized(_writer, what, action=helper_mod._POLKIT_ACTION,
+                             detail=""):
             self.consent_asked.append(what)
             return (True, "") if self.consent else (False, "authorisation was declined")
 

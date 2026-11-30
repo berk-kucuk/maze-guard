@@ -12,7 +12,7 @@ from PyQt6.QtCore import Qt
 from maze.core.events import Event, ThreatLevel
 from maze.core.explain import explain
 from maze.gui.theme import THREAT_COLORS
-from maze.gui.widgets.common import attach_empty_state, setup_table
+from maze.gui.widgets.common import attach_empty_state, plain_tip, setup_table
 from maze.core.tasks import spawn
 
 _IP_RE   = re.compile(r'\b(\d{1,3}(?:\.\d{1,3}){3})\b')
@@ -193,7 +193,7 @@ class EventListWidget(QWidget):
         level_item.setForeground(QColor(THREAT_COLORS[event.level.value]))
         type_item  = QTableWidgetItem(self._type_name(event))
         msg_item   = QTableWidgetItem(event.message)
-        msg_item.setToolTip(event.message)
+        msg_item.setToolTip(plain_tip(event.message))
 
         for col, item in enumerate((time_item, level_item, type_item, msg_item)):
             self._table.setItem(row, col, item)

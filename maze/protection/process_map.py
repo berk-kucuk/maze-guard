@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import os
 import socket
 import struct
@@ -80,6 +81,19 @@ def _unwrap_mapped(ip: str) -> str:
         except OSError:
             pass
     return ip
+
+
+def _is_local_peer(ip: str) -> bool:
+    """True for a remote end that is not an external host: unspecified (a
+    listening socket) or loopback, in either family. Checking only "127."
+    reported every [::1] connection as an external one."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_unspecified or addr.is_loopback
 
 
 def _read_proc_net_tcp() -> list[dict]:
@@ -234,9 +248,7 @@ class ProcessNetworkMonitor:
         conns = []
         for entry in _read_proc_net_tcp():
             rip = _unwrap_mapped(entry["remote_ip"])
-            if rip in ("0.0.0.0", "::", "::ffff:0.0.0.0"):
-                continue
-            if rip.startswith("127."):  # loopback — not an external connection
+            if _is_local_peer(rip):     # listening or loopback, not external
                 continue
             result = inode_map.get(entry["inode"])
             if result:
@@ -260,30 +272,52 @@ class ProcessNetworkMonitor:
         5222, 5269, 6697, 64738, 5060, 5061,
     }
 
+    # Programs that run an application named in their arguments: the
+    # application, not the runtime, is the identity worth matching.
+    _RUNTIMES = ("electron", "node", "nodejs", "java")
+
+    @classmethod
+    def _is_runtime(cls, name: str) -> bool:
+        name = (name or "").lower()
+        return any(name == r or name.startswith(r) and name[len(r):].isdigit()
+                   for r in cls._RUNTIMES)
+
     def _is_known(self, conn: Connection) -> bool:
         """Whether ``conn`` belongs to a known/whitelisted process.
 
-        Matches known-process keys against three identity sources, so that
-        multi-process apps whose comm is renamed ("Socket Process", "electron",
-        "Isolated Web Co") are still recognised:
-          • comm            (conn.process)
-          • exe basename    (conn.exe, when the sandbox lets us read it)
-          • every path component of the cmdline — this is what catches an
-            Electron app by its install dir, e.g.
-            /usr/lib/bitwarden/app.asar → component "bitwarden".
+        Identity comes from what the process cannot rewrite before anything
+        it can (audit #11). Every path component of the WHOLE command line used
+        to count, so any program could pass `--profile /x/firefox/` and be
+        whitelisted; comm and argv[0] are just as freely set (prctl, exec -a).
+          • exe basename (conn.exe) — the real binary, read from
+            /proc/<pid>/exe — is the identity whenever it is readable;
+          • when it is not (a sandboxed child), comm and the path components
+            of argv[0] stand in for it;
+          • the components of the remaining arguments count only when the
+            binary is a runtime that executes an application named there
+            (electron /usr/lib/bitwarden/app.asar → "bitwarden").
         Matching is case-insensitive; a key matches a candidate that equals it
         or begins with "<key>-" / "<key>." (covers firefox-esr, chrome-sandbox,
         chromium-browser) without over-matching unrelated names (wg vs wget).
         """
+        tokens = (conn.cmdline or "").lower().split()
+
+        def parts(tok: str) -> set[str]:
+            return {p for p in tok.split("/") if p}
+
         candidates: set[str] = set()
-        if conn.process:
-            candidates.add(conn.process.lower())
         if conn.exe:
             candidates.add(conn.exe.lower())
-        for tok in (conn.cmdline or "").lower().split():
-            for part in tok.split("/"):
-                if part:
-                    candidates.add(part)
+        else:
+            if conn.process:
+                candidates.add(conn.process.lower())
+            if tokens:
+                candidates |= parts(tokens[0])
+        argv0 = tokens[0].rsplit("/", 1)[-1] if tokens else ""
+        runtime_name = conn.exe or argv0 or conn.process
+        if self._is_runtime(runtime_name):
+            for tok in tokens[1:]:
+                candidates |= parts(tok)
         for k in self._known:
             kl = k.lower()
             for c in candidates:

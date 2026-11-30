@@ -823,3 +823,67 @@ async def prot_verify(prot, helper):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ── audit follow-ups: small fixes ─────────────────────────────────────────────
+
+class SmallFixesTests(unittest.TestCase):
+    def test_ipv6_loopback_is_not_an_external_peer(self):
+        from maze.protection.process_map import _is_local_peer
+        for ip in ("::1", "127.0.0.1", "127.5.5.5", "::", "0.0.0.0",
+                   "::ffff:127.0.0.1", "::ffff:0.0.0.0"):
+            self.assertTrue(_is_local_peer(ip), ip)
+        for ip in ("1.1.1.1", "2606:4700::1111", "192.168.1.5", "fe80::1"):
+            self.assertFalse(_is_local_peer(ip), ip)
+
+    def test_window_scaling_is_no_longer_settable(self):
+        import maze.helper as H
+        self.assertNotIn("net.ipv4.tcp_window_scaling", H._SYSCTL_ALLOWED)
+
+    def test_plain_tip_shows_markup_as_text(self):
+        from maze.gui.widgets.common import plain_tip
+        tip = plain_tip("Rogue AP '<a href=\"http://x\">Free WiFi</a>'\nline 2")
+        self.assertNotIn("<a ", tip)
+        self.assertIn("&lt;a href=", tip)
+        self.assertIn("<br>", tip)
+        self.assertEqual(plain_tip(""), "")
+
+    def test_notifications_are_escaped(self):
+        from maze.gui.tray import _plain
+        self.assertEqual(_plain("<b>x</b> & y"), "&lt;b&gt;x&lt;/b&gt; &amp; y")
+
+
+class ProcessIdentityTests(unittest.TestCase):
+    """The whitelist must key on what a process cannot rewrite (#11)."""
+
+    def _known(self, **kw):
+        from maze.protection.process_map import Connection, ProcessNetworkMonitor
+        mon = ProcessNetworkMonitor({"firefox", "bitwarden"})
+        conn = Connection(pid=1, process=kw.get("comm", ""), local_addr="x:1",
+                          remote_addr="1.2.3.4:9999", remote_ip="1.2.3.4",
+                          remote_port=9999, exe=kw.get("exe", ""),
+                          cmdline=kw.get("cmdline", ""))
+        return mon._is_known(conn)
+
+    def test_an_argument_naming_a_known_program_does_not_whitelist(self):
+        self.assertFalse(self._known(comm="implant", exe="implant",
+                                     cmdline="/tmp/implant --profile /x/firefox/"))
+
+    def test_a_renamed_comm_does_not_whitelist_a_readable_binary(self):
+        self.assertFalse(self._known(comm="firefox", exe="implant",
+                                     cmdline="firefox"))
+
+    def test_the_real_binary_whitelists(self):
+        self.assertTrue(self._known(comm="Socket Process", exe="firefox",
+                                    cmdline="/usr/lib/firefox/firefox -contentproc"))
+
+    def test_an_electron_app_is_recognised_by_its_install_dir(self):
+        self.assertTrue(self._known(comm="electron", exe="electron34",
+                                    cmdline="/usr/lib/electron34/electron "
+                                            "/usr/lib/bitwarden/app.asar"))
+
+    def test_without_a_readable_binary_argv0_stands_in(self):
+        self.assertTrue(self._known(comm="Isolated Web Co",
+                                    cmdline="/usr/lib/firefox/firefox -contentproc"))
+        self.assertFalse(self._known(comm="Isolated Web Co",
+                                     cmdline="/tmp/x /usr/lib/firefox/firefox"))

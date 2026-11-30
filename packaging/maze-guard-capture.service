@@ -1,0 +1,57 @@
+[Unit]
+Description=Maze Guard packet capture (unprivileged)
+Documentation=file:///opt/maze-guard/README.md
+# The unprivileged half of the helper (audit #6): it captures and parses the
+# traffic of the local link — input from anyone on it — and streams events to
+# maze-guard.service, which validates them and alone touches the firewall.
+# Started by maze-guard.service (Wants=), and stopped/restarted with it.
+PartOf=maze-guard.service
+After=maze-guard.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+User=maze-capture
+Group=maze-capture
+ExecStart=@PYTHON@ -I @CAPTURE@
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+# One capability: a raw packet socket. Ambient, so the unprivileged user holds
+# it without setuid or file capabilities; bounded, so it can hold nothing else.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+
+# ── Sandbox ────────────────────────────────────────────────────────────────
+# Reads /sys/class/net and /proc/net, writes nothing at all; reaches the
+# helper only through /run/maze-capture/capture.sock (root:maze-capture).
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateIPC=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_PACKET AF_UNIX AF_NETLINK AF_INET AF_INET6
+MemoryMax=256M
+TasksMax=16

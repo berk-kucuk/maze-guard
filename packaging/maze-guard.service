@@ -5,6 +5,9 @@ Documentation=file:///opt/maze-guard/README.md
 # usable interface and logged 'Device "eth0" does not exist' on every boot.
 Wants=network-online.target
 After=network-online.target firewalld.service
+# Packet capture is a separate, unprivileged service that streams its events
+# to this one (audit #6). It is pulled in here and stops/restarts with us.
+Wants=maze-guard-capture.service
 
 [Service]
 # notify + watchdog: the helper says when it is ready, then pings from its
@@ -26,13 +29,25 @@ TimeoutStopSec=10
 # their sockets, whenever this unit stops). It is created here outside the
 # sandbox ('+') and the helper sets its group and mode itself.
 ExecStartPre=-+/usr/bin/mkdir -p /run/maze
+# The capture service's socket directory, ours alone: the helper sets it to
+# root:maze-capture 0750 so the capture user can reach its socket and only it.
+RuntimeDirectory=maze-capture
+RuntimeDirectoryMode=0750
 
 # ── Sandbox ────────────────────────────────────────────────────────────────
 # Read-only view of the whole filesystem except /run/maze. The helper writes
 # nothing else: firewall changes go to firewalld and unit changes to systemd
-# over D-Bus, and sysctl writes go to /proc/sys, which stays writable.
+# over D-Bus, and sysctl writes go to /proc/sys/net.
 ProtectSystem=strict
 ReadWritePaths=-/run/maze
+# /proc read-only as well, but for the network sysctls. ProtectSystem leaves
+# /proc writable, and with CAP_SYS_PTRACE (kept below to READ other
+# processes' /proc/<pid>/fd) a writable /proc meant /proc/<pid>/mem of any
+# process — PID 1 included — was writable too: a compromised helper could
+# inject code outside this sandbox (audit #6). A write open on a read-only
+# mount fails with EROFS, whatever the capabilities.
+ReadOnlyPaths=/proc
+ReadWritePaths=/proc/sys/net
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
@@ -49,18 +64,20 @@ LockPersonality=true
 RemoveIPC=true
 UMask=0077
 SystemCallArchitectures=native
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+# No AF_PACKET: this process no longer captures packets.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# Capabilities: only what the helper uses. NET_RAW — the packet capture;
-# NET_ADMIN — net.* sysctls; CHOWN — handing the socket to the maze group
+# Capabilities: only what the helper uses. No NET_RAW: packet capture — the
+# part that parses traffic from anyone on the link — runs unprivileged in
+# maze-guard-capture.service (audit #6). NET_ADMIN — net.* sysctls; CHOWN — handing the socket to the maze group
 # (root keeps owning it, so chmod needs no FOWNER); SYS_PTRACE +
 # DAC_READ_SEARCH — reading other users' and root daemons' /proc/<pid>/fd
 # and /exe to attribute connections (reads only: DAC_OVERRIDE, which would
 # also let it WRITE any file, is not kept — audit MG3); KILL — ending its own
 # timed-out children. Gone: reboot, mount/SYS_ADMIN, setuid/setgid, BPF, raw
 # I/O, module loading, FOWNER, DAC_OVERRIDE.
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
 # Bounds on what a misbehaving or abused helper can consume.
 MemoryMax=512M
 TasksMax=64

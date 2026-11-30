@@ -575,6 +575,28 @@ class Dashboard(QMainWindow):
 
     def _on_auto_block(self, event: Event) -> None:
         source = self._source(event)
+        if (event.data or {}).get("skipped"):
+            # The engine declined to block (hourly limit): it says so in the
+            # message. Announcing "Attack blocked" here told the user an
+            # attacker had been stopped while it was still free (audit F305).
+            # The held attack popup is shown as what it is — an attack.
+            # The held attack popup, if any, is shown as what it is — an
+            # attack — with the engine's explanation under it.
+            attack = self._pending_popups.pop(source, None)
+            if attack is not None:
+                self._tray.notify_danger(
+                    self._popup_title(attack, "notif_title_danger"),
+                    f"{attack.message}\n{event.message}", context="threats")
+            elif self._may_notify(event.level) and self._popup_allowed(event):
+                trigger = str((event.data or {}).get("trigger") or "")
+                key = f"evtype_{trigger}"
+                kind = self.state.t(key) if trigger else ""
+                if not kind or kind == key:
+                    kind = trigger.replace("_", " ") or "attack"
+                self._tray.notify_warning(
+                    self.state.t("notif_title_warn").format(kind=kind),
+                    event.message, context="threats")
+            return
         attack = self._pending_popups.pop(source, None)
         if attack is not None:
             # One attack, one notification: what happened, and that it was

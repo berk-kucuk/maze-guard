@@ -139,11 +139,19 @@ A sidebar window with an OLED-black dark theme (default) and a light theme, Engl
 ┌───────────────────────────┼──────────────────┐
 │  Helper Daemon (root, maze-guard.service)    │
 │                           ▼                  │
-│   scapy (ARP/TCP/ICMP/DHCP) ───► push events│
-│   firewalld (firewall rules)                  │
+│   validates + relays capture events          │
+│   firewalld (firewall rules)                 │
 │   sysctl (TCP fingerprint)                   │
+└───────────────────────────▲──────────────────┘
+   /run/maze-capture/capture.sock (root:maze-capture 0660)
+┌───────────────────────────┼──────────────────┐
+│  Packet capture (maze-capture user,          │
+│  maze-guard-capture.service, CAP_NET_RAW)    │
+│   scapy (ARP/TCP/ICMP/DHCP/RA) ──► events    │
 └──────────────────────────────────────────────┘
 ```
+
+Parsing traffic is the one job that takes input from anyone on the link, so it does not run as root. The capture service runs as its own system user with a single capability (`CAP_NET_RAW`) and streams events — never packets — to the helper, which rebuilds each one field by field from a fixed schema before any client sees it. The helper holds the firewall, the sysctls and the process map, and never parses a packet.
 
 The helper runs as a systemd service and publishes a Unix socket at `/run/maze/maze.sock`, owned `root:maze` with mode `0660`. Only members of the `maze` group can reach it — enforced both by file permissions and an in-process `SO_PEERCRED` group-membership check. A `firewall-cmd` request must match one of the few exact invocation shapes Maze Guard sends (a query, a reload, setting the zone target to `DROP`/`default`, or adding/removing one validated rich rule, optionally with `--permanent` and a known zone). Anything else is rejected before reaching a subprocess call.
 
@@ -395,7 +403,7 @@ Confirmed active attacks (port scan, stealth scan, correlated attack chain) from
 - **Group-gated socket + peer verification.** The socket is `root:maze` mode `0660`, so only `maze`-group members can open it, and the helper additionally re-checks each caller's group membership via `SO_PEERCRED`. Processes running as other users cannot send commands.
 - **Adding protection is free; removing it needs consent.** Group membership answers "is this the desktop user?", which is *not* the right question for a destructive request — anything running as that user, invited or not, passes it. So stopping the firewall, lowering the inbound shield and removing a block on an attacker each require polkit authorisation (`org.mazeguard.disable-protection`), and the caller is pinned as `pid,start-time,uid` so a recycled pid cannot inherit somebody else's approval. Blocking an attacker, raising the shield and starting the firewall stay unauthenticated — including the automatic block, which has no user present to answer a prompt. Malware running as you can raise the dialog; it cannot answer it.
 - **No arbitrary execution.** The helper exposes a fixed command set. Every argument is checked against an allowlist or a regex, commands are executed as argument lists (never through a shell), and there is no file-read, file-write or run-anything API. `--set-default-zone` is deliberately absent: Maze Guard never sets the default zone, and permitting it would have allowed `--set-default-zone trusted` — a one-line firewall bypass.
-- **Sandboxed service.** The unit (`packaging/maze-guard.service`, shared by the package and `install.sh`) runs Python isolated (`-I`), sees the filesystem read-only except `/run/maze`, holds only the capabilities it uses (packet capture, net sysctls, socket ownership, reading `/proc/<pid>/fd`), and filters system calls. `systemd-analyze security maze-guard.service` rates it 3.4 (OK). A watchdog restarts a helper that is running but wedged, and the GUI warns when the running helper is older than the interface.
+- **Privilege-separated, sandboxed services.** The helper unit (`packaging/maze-guard.service`, shared by the package and `install.sh`) runs Python isolated (`-I`), sees the filesystem read-only except `/run/maze` and the network sysctls — `/proc` included, so `CAP_SYS_PTRACE` (kept to read `/proc/<pid>/fd`) cannot write another process's memory — holds only the capabilities it uses (net sysctls, socket ownership, reading `/proc/<pid>/fd`), and filters system calls; `systemd-analyze security` rates it 3.1 (OK). Packet capture is a separate unit (`packaging/maze-guard-capture.service`) running as the unprivileged `maze-capture` user with only `CAP_NET_RAW`, rated 1.6. A watchdog restarts a helper that is running but wedged, and the GUI warns when the running helper is older than the interface.
 - **Tested adversarially.** `tests/test_helper_security.py` pins every closed hole and runs a fuzzer that sends thousands of malformed and hostile requests through the real dispatcher, asserting on each that nothing outside the allow-list executes, nothing that needs consent runs without it, and the helper never raises.
 - **Every state change is audited.** Rule changes, service control and sysctl writes are logged to the journal with the calling `pid`, `uid` and program name (`journalctl -u maze-guard.service`). Read-only polling is not logged, so the lines that matter stay visible.
 - **Default-zone rich rules.** Maze Guard adds and removes explicit rich rules on the *active* default zone, whatever it is. Removing a rule restores the previous state instantly. The one global change it makes is the inbound shield, which sets that zone's target to `DROP`; it is a labelled switch on the Protection page, deliberately stays up when the app quits (the quit summary says so, and lowering it needs your password), and is read back from firewalld rather than remembered, so the switch always matches reality.
@@ -453,10 +461,12 @@ maze/
 │   ├── network_info.py    # Interface info, firewall status
 │   └── recon.py           # Attacker reconnaissance + risk scoring
 ├── helper.py              # Privileged daemon (runs as root via systemd)
+├── capture.py             # Unprivileged packet capture (maze-capture user)
 └── helper_client.py       # Async client for the helper socket
 packaging/
 ├── PKGBUILD               # Arch package
 ├── maze-guard.service     # Helper unit (sandbox, watchdog) — shared with install.sh
+├── maze-guard-capture.service  # Unprivileged packet-capture unit
 └── org.mazeguard.policy   # polkit actions: disable-protection, block-network
 ```
 

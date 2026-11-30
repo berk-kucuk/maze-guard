@@ -146,6 +146,10 @@ class Attacker:
     banners: dict = field(default_factory=dict)
     packets: int = 0
     blocked: bool = False
+    # The hardware address the firewall actually holds a drop rule for. Not
+    # `mac`, which may have been learned from an unauthenticated ARP packet:
+    # unblocking removed that one and left the real rule in place.
+    blocked_mac: str = ""
     post_block: dict = field(default_factory=dict)   # traffic the block ate
     recon: dict = field(default_factory=dict)
     actions: list = field(default_factory=list)
@@ -194,6 +198,7 @@ class Attacker:
             "ports_probed": self.ports_probed,
             "open_ports": self.open_ports, "banners": _jsonable(self.banners),
             "packets": self.packets, "blocked": self.blocked,
+            "blocked_mac": self.blocked_mac,
             "post_block": _jsonable(self.post_block),
             "recon": _jsonable(self.recon), "actions": self.actions,
             "evidence": [e.to_dict() for e in self.evidence],
@@ -218,6 +223,7 @@ class Attacker:
         a.banners = d.get("banners", {})
         a.packets = int(d.get("packets", 0))
         a.blocked = bool(d.get("blocked", False))
+        a.blocked_mac = str(d.get("blocked_mac", "") or "")
         a.post_block = d.get("post_block", {}) or {}
         a.recon = d.get("recon", {})
         a.actions = d.get("actions", [])
@@ -472,6 +478,17 @@ class IncidentStore:
             self._dirty = True
         self.add_action(ip, "firewall block added" if blocked
                         else "firewall block removed")
+
+    def set_blocked_mac(self, ip: str, mac: str) -> None:
+        """Remember which hardware address was blocked for ``ip`` ("" when
+        that block is removed)."""
+        with self._lock:
+            att = self._attackers.get(ip)
+            if att is None or att.blocked_mac == mac:
+                return
+            att.blocked_mac = mac
+            self._dirty = True
+        self._maybe_save()
 
     # ── query ─────────────────────────────────────────────────────────────
 

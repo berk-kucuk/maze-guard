@@ -20,7 +20,7 @@ from PyQt6.QtGui import QColor
 from maze.core.events import Event, ThreatLevel
 from maze.gui.theme import THREAT_COLORS
 from maze.gui.widgets.common import (
-    StatTile, attach_empty_state, card, chip, set_chip, setup_table,
+    StatTile, attach_empty_state, card, chip, plain_tip, set_chip, setup_table,
 )
 from maze.utils.network_info import get_interface_info, get_open_ports
 from maze.core.tasks import spawn
@@ -467,7 +467,7 @@ class DashboardView(QWidget):
             level = QTableWidgetItem(s.t(f"threat_{event.level.value}"))
             level.setForeground(QColor(THREAT_COLORS[event.level.value]))
             msg = QTableWidgetItem(event.message)
-            msg.setToolTip(event.message)
+            msg.setToolTip(plain_tip(event.message))
             for col, item in enumerate((when, level, msg)):
                 self._recent_table.setItem(row, col, item)
         self._recent_empty.sync()

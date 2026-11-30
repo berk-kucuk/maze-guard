@@ -186,6 +186,40 @@ class TestAnomalyDetector(unittest.TestCase):
         self.assertEqual(len(anomalies), 1)
         self.assertEqual(anomalies[0].data["technique"], "arp_poisoning")
 
+    def test_a_foreign_mac_claiming_our_address_is_dangerous(self):
+        """The helper used to drop any ARP naming our own address as 'ours';
+        another MAC claiming it is impersonation or a conflict (#9)."""
+        bus = CollectingBus()
+        det = self._detector(bus)
+        det._gw_mac = "02:00:00:00:00:01"
+
+        async def scenario():
+            for _ in range(3):
+                await det._on_packet({"event": "arp", "op": 2, "own": True,
+                                      "src": "10.0.0.5",
+                                      "mac": "aa:bb:cc:dd:ee:66",
+                                      "dst": "10.0.0.1"})
+        run(scenario())
+        anomalies = bus.of_type(EventType.ANOMALY)
+        self.assertEqual(len(anomalies), 1)
+        self.assertEqual(anomalies[0].level, ThreatLevel.DANGEROUS)
+        self.assertEqual(anomalies[0].data["technique"], "own_address_claim")
+        # Nothing to scan or block: the address is ours.
+        self.assertNotIn("ip", anomalies[0].data)
+        self.assertNotIn("src", anomalies[0].data)
+
+    def test_the_gateway_answering_for_us_is_proxy_arp_not_an_attack(self):
+        bus = CollectingBus()
+        det = self._detector(bus)
+        det._gw_mac = "02:00:00:00:00:01"
+
+        async def scenario():
+            await det._on_packet({"event": "arp", "op": 2, "own": True,
+                                  "src": "10.0.0.5", "mac": "02:00:00:00:00:01",
+                                  "dst": "10.0.0.7"})
+        run(scenario())
+        self.assertEqual(bus.events, [])
+
     def test_second_dhcp_server_is_dangerous(self):
         bus = CollectingBus()
         det = self._detector(bus)
@@ -229,6 +263,47 @@ class TestAnomalyDetector(unittest.TestCase):
         self.assertEqual(len(chains), 1)
         self.assertEqual(sorted(chains[0].data["stages"]),
                          ["arp_spoof", "port_scan"])
+
+    def test_a_chain_carries_only_the_frame_macs_of_its_scans(self):
+        """The engine verifies a chain's source against the Ethernet sources
+        of the joined scans. An ARP event's MAC is a field its sender wrote,
+        so it must not vouch for anything (F105)."""
+        bus = CollectingBus()
+        det = self._detector(bus)
+        bus.subscribe_all(det._on_event)
+
+        async def scenario():
+            await bus.emit(Event(type=EventType.PORT_SCAN,
+                                 level=ThreatLevel.DANGEROUS, message="scan",
+                                 data={"src": "10.0.0.99",
+                                       "macs": ["AA:BB:CC:00:00:01"]}))
+            await bus.emit(Event(type=EventType.ARP_SPOOF,
+                                 level=ThreatLevel.DANGEROUS, message="spoof",
+                                 data={"ip": "10.0.0.99",
+                                       "macs": ["de:ad:be:ef:00:01"]}))
+        run(scenario())
+        chains = bus.of_type(EventType.ATTACK_CHAIN)
+        self.assertEqual(len(chains), 1)
+        self.assertEqual(chains[0].data["macs"], ["aa:bb:cc:00:00:01"])
+
+    def test_a_chain_without_scans_carries_no_frame_mac(self):
+        bus = CollectingBus()
+        det = self._detector(bus)
+        bus.subscribe_all(det._on_event)
+
+        async def scenario():
+            await bus.emit(Event(type=EventType.HOST_SWEEP,
+                                 level=ThreatLevel.SUSPICIOUS, message="sweep",
+                                 data={"src": "10.0.0.50"}))
+            await bus.emit(Event(type=EventType.ARP_SCAN,
+                                 level=ThreatLevel.SUSPICIOUS, message="arp",
+                                 data={"src": "10.0.0.50",
+                                       "mac": "02:00:00:00:00:50",
+                                       "macs": ["02:00:00:00:00:50"]}))
+        run(scenario())
+        chains = bus.of_type(EventType.ATTACK_CHAIN)
+        self.assertEqual(len(chains), 1)
+        self.assertEqual(chains[0].data["macs"], [])
 
     def test_unrelated_sources_do_not_form_a_chain(self):
         bus = CollectingBus()
@@ -805,6 +880,7 @@ class TestHelperRuleAllowlist(unittest.TestCase):
             self.helper._sniff_once("lo", self.helper._PushLimiter(400), 1)
         finally:
             self.helper._push, sa.sniff = original_push, original_sniff
+            sa.conf.layers.unfilter()     # process-wide; other tests dissect
 
         kinds = [p["event"] for p in pushed]
         self.assertEqual(kinds, ["arp", "tcp", "tcp", "icmp", "dhcp", "dhcp"])
@@ -814,6 +890,165 @@ class TestHelperRuleAllowlist(unittest.TestCase):
         self.assertEqual(pushed[4]["mtype"], 2)
         self.assertEqual(pushed[5]["mtype"], 2)
         self.assertTrue(all(p.get("src") != "10.0.0.5" for p in pushed))
+
+    def _capture(self, frames: list) -> list[dict]:
+        """Feed wire bytes through the real capture path, as sniff() would
+        after dissecting them, and return what the helper published."""
+        import scapy.all as sa
+        pushed: list[dict] = []
+        original_push, original_sniff = self.helper._push, sa.sniff
+        original_ips = self.helper._get_iface_ips
+        self.helper._push = pushed.append
+        self.helper._get_iface_ips = lambda iface: {"10.0.0.5"}
+
+        def fake_sniff(**kw):
+            # Dissect only now, after _sniff_once has limited the layers.
+            for raw in frames:
+                kw["prn"](sa.Ether(raw))
+
+        try:
+            sa.sniff = fake_sniff
+            self.helper._sniff_once("lo", self.helper._PushLimiter(400), 1)
+        finally:
+            self.helper._push, sa.sniff = original_push, original_sniff
+            self.helper._get_iface_ips = original_ips
+            sa.conf.layers.unfilter()
+        return pushed
+
+    def test_tunnelled_frames_are_not_reported_as_on_link(self):
+        """An ARP, DHCP offer or router advertisement inside a tunnel was
+        published as seen on this link (F102): any host able to route a UDP
+        datagram here could raise ARP-poisoning and rogue-DHCP alerts."""
+        try:
+            from scapy.all import (ARP, BOOTP, DHCP, IP, IPv6, UDP, Ether)
+            from scapy.layers.inet6 import ICMPv6ND_RA
+            from scapy.layers.vxlan import VXLAN
+        except Exception:
+            self.skipTest("scapy is not installed")
+        offer = (BOOTP() / DHCP(options=[("message-type", "offer"),
+                                         ("server_id", "10.0.0.66"), "end"]))
+        outer = Ether() / IP(src="203.0.113.7", dst="10.0.0.5")
+        frames = [bytes(f) for f in (
+            outer / UDP(sport=68, dport=4789) / VXLAN()
+            / Ether() / ARP(op=2, psrc="10.0.0.1", pdst="10.0.0.5",
+                            hwsrc="02:00:00:00:00:66"),
+            outer / UDP(sport=68, dport=4789) / VXLAN()
+            / Ether() / IP(src="10.0.0.66") / UDP(sport=67, dport=68) / offer,
+            Ether() / IP(src="203.0.113.7", dst="10.0.0.5", proto=41)
+            / IPv6(src="fe80::66", dst="ff02::1") / ICMPv6ND_RA(),
+            Ether() / IP(src="203.0.113.7", dst="10.0.0.5", proto=4)
+            / IP(src="10.0.0.66", dst="255.255.255.255")
+            / UDP(sport=67, dport=68) / offer,
+        )]
+        self.assertEqual(self._capture(frames), [])
+
+    def test_dissection_stops_at_the_layers_the_handler_reads(self):
+        """Application payloads (SMB on 445, DNS on 53, VXLAN on 4789) were
+        parsed as root on every admitted packet and never read (F101)."""
+        try:
+            import scapy.all as sa
+            from scapy.all import DNS, DNSQR, IP, TCP, UDP, Ether, Raw
+        except Exception:
+            self.skipTest("scapy is not installed")
+        seen: list[list[str]] = []
+        frames = [bytes(f) for f in (
+            Ether() / IP(src="10.0.0.9", dst="10.0.0.5")
+            / TCP(sport=139, dport=445, flags="S") / Raw(b"\x00" * 40),
+            Ether() / IP(src="10.0.0.5", dst="1.1.1.1")
+            / UDP(sport=5555, dport=53) / DNS(qd=DNSQR(qname="example.com")),
+        )]
+        original_sniff, original_push = sa.sniff, self.helper._push
+        original_ips = self.helper._get_iface_ips
+
+        def fake_sniff(**kw):
+            for raw in frames:
+                pkt, names = sa.Ether(raw), []
+                layer = pkt
+                while layer:
+                    names.append(type(layer).__name__)
+                    layer = layer.payload
+                seen.append(names)
+                kw["prn"](pkt)
+
+        try:
+            sa.sniff = fake_sniff
+            self.helper._push = lambda _e: None
+            self.helper._get_iface_ips = lambda iface: {"10.0.0.5"}
+            self.helper._sniff_once("lo", self.helper._PushLimiter(400), 1)
+        finally:
+            sa.sniff, self.helper._push = original_sniff, original_push
+            self.helper._get_iface_ips = original_ips
+            sa.conf.layers.unfilter()
+        self.assertEqual(seen, [["Ether", "IP", "TCP", "Raw"],
+                                ["Ether", "IP", "UDP", "Raw"]])
+
+    def test_arp_claiming_our_address_is_passed_on_unless_it_is_ours(self):
+        """A frame naming our address with another MAC is impersonation and
+        was silently dropped as our own traffic (#9)."""
+        try:
+            from scapy.all import ARP, Ether
+        except Exception:
+            self.skipTest("scapy is not installed")
+        ours = "02:00:00:00:00:05"
+        frames = [bytes(f) for f in (
+            Ether(src=ours) / ARP(op=2, psrc="10.0.0.5", hwsrc=ours,
+                                  pdst="10.0.0.1"),
+            Ether(src="aa:bb:cc:dd:ee:66")
+            / ARP(op=2, psrc="10.0.0.5", hwsrc="aa:bb:cc:dd:ee:66",
+                  pdst="10.0.0.1"),
+        )]
+        saved = self.helper._own_macs
+        self.helper._own_macs = lambda: {ours}
+        try:
+            pushed = self._capture(frames)
+        finally:
+            self.helper._own_macs = saved
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["mac"], "aa:bb:cc:dd:ee:66")
+        self.assertTrue(pushed[0]["own"])
+
+    def test_a_flood_cannot_starve_the_rare_critical_packets(self):
+        """One shared 400/s budget let a SYN or who-has flood push a forged
+        router advertisement or DHCP offer out as 'throttled' (#4)."""
+        limits = self.helper._PushLimits()
+        bulk = sum(1 for _ in range(5000) if limits.allow("bulk"))
+        arp = sum(1 for _ in range(5000) if limits.allow("arp"))
+        self.assertEqual(bulk, limits.BUDGETS["bulk"])
+        self.assertEqual(arp, limits.BUDGETS["arp"])
+        self.assertTrue(limits.allow("critical"))
+        self.assertTrue(limits.allow("arp_reply"))
+
+    def test_one_unreadable_packet_does_not_end_the_capture(self):
+        """An exception out of the per-packet handler ended sniff() and left
+        the detectors blind through a growing backoff."""
+        try:
+            import scapy.all as sa
+            from scapy.all import ARP, Ether
+        except Exception:
+            self.skipTest("scapy is not installed")
+        pushed: list[dict] = []
+        calls = {"n": 0}
+
+        def flaky_push(event):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("boom")
+            pushed.append(event)
+
+        packets = [Ether() / ARP(op=1, psrc=f"10.0.0.{i}", pdst="10.0.0.5")
+                   for i in (9, 10)]
+        original_sniff, original_push = sa.sniff, self.helper._push
+        original_ips = self.helper._get_iface_ips
+        try:
+            sa.sniff = lambda **kw: [kw["prn"](p) for p in packets]
+            self.helper._push = flaky_push
+            self.helper._get_iface_ips = lambda iface: {"10.0.0.5"}
+            self.helper._sniff_once("lo", self.helper._PushLimiter(400), 1)
+        finally:
+            sa.sniff, self.helper._push = original_sniff, original_push
+            self.helper._get_iface_ips = original_ips
+            sa.conf.layers.unfilter()
+        self.assertEqual([p["src"] for p in pushed], ["10.0.0.10"])
 
     def test_slow_command_cannot_freeze_the_helper(self):
         """A hung external command must not take the daemon down with it.
@@ -999,7 +1234,7 @@ class TestHelperRuleAllowlist(unittest.TestCase):
         async def up():
             return True
 
-        async def verdict(writer, what, action=None):
+        async def verdict(writer, what, action=None, detail=""):
             return (True, "") if granted else (False, "authorisation was declined")
 
         saved = (helper._run, helper._firewalld_active,

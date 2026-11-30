@@ -199,6 +199,74 @@ class BlockOrderingTests(EngineTestBase):
             run(self.engine._do_recon("192.168.1.50", auto_block=False))
         self.assertEqual(order, ["recon"])
 
+    def test_an_automatic_sweep_needs_a_verified_source_too(self):
+        """With auto-block off the engine still sweeps on its own initiative;
+        a forged source must not get a neighbour probed (F105 / #10)."""
+        order: list[str] = []
+        with self._patched(order, verified=None):
+            run(self.engine._do_recon("192.168.1.50", auto_block=False,
+                                      trigger="port_scan", automatic=True))
+        self.assertEqual(order, [])
+        with self._patched(order):
+            run(self.engine._do_recon("192.168.1.51", auto_block=False,
+                                      trigger="port_scan", automatic=True))
+        self.assertEqual(order, ["recon"])
+
+    def test_a_source_with_no_frame_mac_is_never_verified(self):
+        """An attack chain built from detections that carry no Ethernet source
+        (forged ICMP timestamp + forged ARP who-has) named a neighbour, whose
+        address the kernel could resolve — and that alone got it blocked and
+        swept (F105). With no frame to compare, the source is refused before
+        any ARP lookup."""
+        looked_up: list[str] = []
+
+        def fake_arp(ip):
+            looked_up.append(ip)
+            return "02:00:00:00:00:50"
+
+        with unittest.mock.patch.object(type(self.engine), "_arp_mac",
+                                        staticmethod(fake_arp)):
+            self.assertIsNone(run(self.engine._verified_source_mac(
+                "192.168.1.50", [])))
+            self.assertIsNone(run(self.engine._verified_source_mac(
+                "192.168.1.50", ["", None])))
+            self.assertEqual(looked_up, [])
+            # A frame MAC that matches the kernel's entry still verifies.
+            self.assertEqual(run(self.engine._verified_source_mac(
+                "192.168.1.50", ["02:00:00:00:00:50"])), "02:00:00:00:00:50")
+            # And one that does not, does not.
+            self.assertIsNone(run(self.engine._verified_source_mac(
+                "192.168.1.50", ["02:00:00:00:00:99"])))
+
+    def test_an_attack_chain_without_frame_macs_is_neither_blocked_nor_swept(self):
+        order: list[str] = []
+
+        async def fake_block(_engine, ip, mac=""):
+            order.append("block")
+            return True
+
+        async def fake_recon(ip, **kw):
+            order.append("recon")
+            from maze.utils.recon import ReconResult
+            return ReconResult(ip=ip)
+
+        chain = Event(type=EventType.ATTACK_CHAIN, level=ThreatLevel.DANGEROUS,
+                      message="chain", data={"src": "192.168.1.50",
+                                             "stages": ["arp_scan", "host_sweep"],
+                                             "macs": []})
+        with unittest.mock.patch.object(type(self.engine), "block_ip", fake_block), \
+             unittest.mock.patch("maze.utils.recon.recon_ip", fake_recon), \
+             unittest.mock.patch.object(type(self.engine), "_arp_mac",
+                                        staticmethod(lambda ip: "02:00:00:00:00:50")), \
+             unittest.mock.patch.object(type(self.engine), "_infra_ips",
+                                        lambda _engine: set()):
+            run(self.engine._do_recon("192.168.1.50", auto_block=True,
+                                      trigger=chain.type.value,
+                                      frame_macs=chain.data["macs"],
+                                      automatic=True))
+        self.assertEqual(order, [])
+        self.assertEqual(self._of_type(EventType.IP_BLOCKED), [])
+
     def test_recon_enriches_the_inventory_by_mac(self):
         self.engine.identity._network_id = "wifi:home"
         self.engine.inventory._learn_window = 0.0
@@ -413,6 +481,79 @@ class ConfigMigrationTests(unittest.TestCase):
     def test_auto_profile_switching_turned_back_on_sticks(self):
         cfg = self._load({"config_version": 3, "auto_profile_switch": True})
         self.assertTrue(cfg.auto_profile_switch)
+
+    def test_a_chosen_threshold_of_ten_is_kept(self):
+        """Only pre-versioning files hold the OLD default 10 (F304)."""
+        self.assertEqual(self._load({"config_version": 3,
+                                     "port_scan_threshold": 10}).port_scan_threshold, 10)
+        self.assertEqual(self._load({"port_scan_threshold": 10}).port_scan_threshold, 25)
+
+    def test_a_removed_default_process_stays_removed(self):
+        """The defaults merge put a removed default straight back (F303)."""
+        from maze.utils.config import MazeConfig
+        defaults = MazeConfig.__dataclass_fields__["known_processes"].default_factory()
+        gone = defaults[0]
+        cfg = self._load({"config_version": 3,
+                          "known_processes": [d for d in defaults if d != gone],
+                          "known_processes_removed": [gone]})
+        self.assertNotIn(gone, cfg.known_processes)
+        cfg = self._load({"config_version": 3, "known_processes": []})
+        self.assertIn(gone, cfg.known_processes)
+
+    def test_a_missing_custom_profile_falls_back_visibly(self):
+        """F302: the stored value now says what runs."""
+        cfg = self._load({"config_version": 3, "profile": "custom:cafe",
+                          "custom_profiles": []})
+        self.assertEqual(cfg.profile, "home")
+
+
+class BlockedMacTests(EngineTestBase):
+    """Unblocking removes the MAC the block actually installed (#13)."""
+
+    class _Fw:
+        def __init__(self):
+            self.removed: list[str] = []
+            self.added: list[str] = []
+            self._helper = None
+            self.last_error = ""
+
+        async def block_ip(self, ip):
+            return True
+
+        async def unblock_ip(self, ip):
+            return True
+
+        async def block_mac(self, mac):
+            self.added.append(mac)
+            return True
+
+        async def unblock_mac(self, mac):
+            self.removed.append(mac)
+            return True
+
+    def test_unblock_removes_the_verified_mac_not_the_remembered_one(self):
+        fw = self._Fw()
+        self.engine._modules["firewall"] = fw
+        ip = "192.168.1.50"
+        self.engine.incidents.record(Event(
+            type=EventType.PORT_SCAN, level=ThreatLevel.DANGEROUS,
+            message="scan", data={"src": ip}))
+        # A spoofed ARP earlier taught the dossier the wrong hardware address.
+        self.engine.incidents.get(ip).mac = "bb:bb:bb:bb:bb:bb"
+        run(self.engine.block_ip(ip, mac="AA:AA:AA:AA:AA:AA"))
+        self.assertEqual(fw.added, ["AA:AA:AA:AA:AA:AA"])
+        self.assertEqual(self.engine.incidents.get(ip).blocked_mac,
+                         "aa:aa:aa:aa:aa:aa")
+        run(self.engine.unblock_ip(ip))
+        self.assertEqual(fw.removed, ["aa:aa:aa:aa:aa:aa"])
+        self.assertEqual(self.engine.incidents.get(ip).blocked_mac, "")
+
+    def test_the_blocked_mac_survives_a_save(self):
+        from maze.core.incident import Attacker
+        a = Attacker(ip="192.168.1.50")
+        a.blocked_mac = "aa:aa:aa:aa:aa:aa"
+        self.assertEqual(Attacker.from_dict(a.to_dict()).blocked_mac,
+                         "aa:aa:aa:aa:aa:aa")
 
 
 class WhitelistTests(EngineTestBase):

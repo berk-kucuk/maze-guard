@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
 )
 
 from maze.gui.theme import THREAT_COLORS
-from maze.gui.widgets.common import attach_empty_state, setup_table
+from maze.gui.widgets.common import attach_empty_state, plain_tip, setup_table
 from maze.protection.process_map import Connection
 
 # Ports common enough that naming them is more useful than the number.
@@ -97,7 +97,7 @@ class ConnectionMapWidget(QWidget):
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 if col == 0 and c.cmdline:
-                    item.setToolTip(c.cmdline)
+                    item.setToolTip(plain_tip(c.cmdline))
                 if col == 5 and known is False:
                     item.setForeground(QColor(THREAT_COLORS["suspicious"]))
                 elif col == 5:
