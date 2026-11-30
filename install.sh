@@ -58,6 +58,7 @@ done
 
 # ── Install paths ─────────────────────────────────────────────────────────────
 SERVICE_FILE="/etc/systemd/system/maze-guard.service"
+CAPTURE_FILE="/etc/systemd/system/maze-guard-capture.service"
 MAZE_GROUP="maze"
 
 if $USER_MODE; then
@@ -92,6 +93,7 @@ do_uninstall() {
   # Stop & remove the privileged helper daemon (system install only)
   if $NEED_ROOT && command -v systemctl &>/dev/null; then
     systemctl disable --now maze-guard.service 2>/dev/null || true
+    rm -f "$CAPTURE_FILE"
     [[ -f "$SERVICE_FILE" ]] && { rm -f "$SERVICE_FILE"; systemctl daemon-reload; info "Removed maze-guard.service"; }
     rm -f /usr/share/polkit-1/actions/org.mazeguard.policy
     rm -rf /run/maze
@@ -462,6 +464,15 @@ setup_daemon() {
   [[ -f "$UNIT_SRC" ]] || fatal "packaging/maze-guard.service not found"
   sed -e "s|@PYTHON@|$VENV_PY_ABS|" -e "s|@HELPER@|$HELPER_ABS|" "$UNIT_SRC" > "$SERVICE_FILE"
   ok "Service unit: $SERVICE_FILE"
+  # Packet capture runs unprivileged, as its own user, pulled in by the
+  # helper unit (Wants=) and stopped with it (PartOf=).
+  getent passwd maze-capture >/dev/null 2>&1 \
+      || useradd --system --user-group --no-create-home --home-dir / \
+                 --shell /usr/bin/nologin --comment "Maze Guard packet capture" \
+                 maze-capture 2>/dev/null || true
+  sed -e "s|@PYTHON@|$VENV_PY_ABS|" -e "s|@CAPTURE@|$INSTALL_DIR/maze/capture.py|" \
+      "$SRC_DIR/packaging/maze-guard-capture.service" > "$CAPTURE_FILE"
+  ok "Capture unit: $CAPTURE_FILE"
 
   # 4. enable + start
   systemctl daemon-reload
@@ -497,9 +508,9 @@ fi
 echo "Removing Maze Guard..."
 if \$NEED_ROOT && command -v systemctl &>/dev/null; then
   systemctl disable --now maze-guard.service 2>/dev/null || true
-  rm -f "$SERVICE_FILE"
+  rm -f "$SERVICE_FILE" "$CAPTURE_FILE"
   systemctl daemon-reload
-  rm -rf /run/maze
+  rm -rf /run/maze /run/maze-capture
 fi
 rm -rf "$INSTALL_DIR"
 rm -f  "$LAUNCHER"

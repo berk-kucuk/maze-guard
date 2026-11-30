@@ -19,6 +19,7 @@ set -euo pipefail
 
 SERVICE_NAME="maze-guard.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
+CAPTURE_PATH="/etc/systemd/system/maze-guard-capture.service"
 LEGACY_SERVICE="maze.service"          # what older versions of this script installed
 DEST="/usr/local/lib/maze-guard-dev"
 POLICY_DST="/usr/share/polkit-1/actions/org.mazeguard.policy"
@@ -46,7 +47,7 @@ remove_legacy() {
 uninstall() {
   info "Stopping and disabling ${SERVICE_NAME}"
   systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
-  rm -f "$SERVICE_PATH"
+  rm -f "$SERVICE_PATH" "$CAPTURE_PATH"
   remove_legacy
   systemctl daemon-reload
   rm -rf "$DEST"
@@ -108,6 +109,14 @@ info "Writing ${SERVICE_PATH}"
 sed -e "s|@PYTHON@|$PYTHON|" -e "s|@HELPER@|$DEST/maze/helper.py|" \
     "$REPO_DIR/packaging/maze-guard.service" > "$SERVICE_PATH"
 chmod 0644 "$SERVICE_PATH"
+# Packet capture: unprivileged, its own user, pulled in by the helper unit.
+getent passwd maze-capture >/dev/null 2>&1 \
+    || useradd --system --user-group --no-create-home --home-dir / \
+               --shell /usr/bin/nologin --comment "Maze Guard packet capture" \
+               maze-capture 2>/dev/null || true
+sed -e "s|@PYTHON@|$PYTHON|" -e "s|@CAPTURE@|$DEST/maze/capture.py|" \
+    "$REPO_DIR/packaging/maze-guard-capture.service" > "$CAPTURE_PATH"
+chmod 0644 "$CAPTURE_PATH"
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME" >/dev/null 2>&1

@@ -26,6 +26,13 @@ _setup_group() {
     # so the group is NOT guaranteed to exist yet when we get here — create it
     # ourselves (idempotent) so ordering never matters.
     getent group maze >/dev/null 2>&1 || groupadd -r maze 2>/dev/null || true
+    # The unprivileged packet-capture service runs as its own system user
+    # (sysusers creates it too, but only after this scriptlet). It is NOT
+    # added to 'maze': it reaches the capture socket and nothing else.
+    getent passwd maze-capture >/dev/null 2>&1 \
+        || useradd --system --user-group --no-create-home --home-dir / \
+                   --shell /usr/bin/nologin --comment "Maze Guard packet capture" \
+                   maze-capture 2>/dev/null || true
 }
 
 # Best-effort discovery of the unprivileged desktop user pacman/the AUR helper
@@ -159,6 +166,7 @@ post_remove() {
     # reason the unit carries no RuntimeDirectory=. Wiping the directory killed
     # the panic button / kill switches under a still-running maze-switchd.
     rm -f /run/maze/maze.sock 2>/dev/null || true
+    rm -rf /run/maze-capture 2>/dev/null || true
     rmdir /run/maze 2>/dev/null || true             # only if nothing else is left
     rm -rf "$_INSTALL_DIR/venv" 2>/dev/null || true   # pre-maze-python leftovers
     _refresh_desktop

@@ -7,7 +7,7 @@ from PyQt6.QtCore import Qt
 
 from maze.core.verify import FAIL, INFO, NA, PASS, WARN, Verdict
 from maze.gui.theme import THREAT_COLORS
-from maze.gui.widgets.common import ToggleSwitch, chip, set_chip
+from maze.gui.widgets.common import ToggleSwitch, chip, plain_tip, set_chip
 from maze.core.tasks import spawn
 
 # Colour and one-word label per verdict. The label answers the question the
@@ -429,7 +429,7 @@ class ModuleStatusWidget(QWidget):
                     verdict.status, _VERDICT_STYLE[NA])
                 row.detail.setText(f"{s.t(label_key)} — {verdict.summary}")
                 row.detail.setStyleSheet(f"color: {colour};")
-                row.detail.setToolTip("\n".join(verdict.evidence))
+                row.detail.setToolTip(plain_tip("\n".join(verdict.evidence)))
                 row.detail.setVisible(True)
             else:
                 # With nothing more specific to say, say what the module is for.

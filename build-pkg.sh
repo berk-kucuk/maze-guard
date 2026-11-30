@@ -118,6 +118,9 @@ done
 [[ -f "$PKG_SRC/maze-guard.service" ]] \
   && cp "$PKG_SRC/maze-guard.service" "$STAGE/" \
   || die "Missing $PKG_SRC/maze-guard.service"
+[[ -f "$PKG_SRC/maze-guard-capture.service" ]] \
+  && cp "$PKG_SRC/maze-guard-capture.service" "$STAGE/" \
+  || die "Missing $PKG_SRC/maze-guard-capture.service"
 
 info "Creating source tarball"
 tar czf "$BUILD/maze-guard-${VER}.tar.gz" -C "$OUT/stage" "maze-guard-${VER}"
@@ -125,8 +128,13 @@ rm -rf "$OUT/stage"
 
 # ── Assemble the makepkg working dir ──────────────────────────────────────────
 cp "$PKG_SRC/PKGBUILD" "$PKG_SRC/maze-guard.install" "$BUILD/"
-# Pin pkgver to the version we just built (leaves packaging/PKGBUILD untouched).
+# Pin pkgver to the version we just built, in the build copy and in
+# packaging/PKGBUILD too, so the source PKGBUILD never lags behind the package.
 sed -i "s/^pkgver=.*/pkgver=${VER}/" "$BUILD/PKGBUILD"
+if ! grep -qx "pkgver=${VER}" "$PKG_SRC/PKGBUILD"; then
+    sed -i "s/^pkgver=.*/pkgver=${VER}/" "$PKG_SRC/PKGBUILD"
+    info "packaging/PKGBUILD pkgver -> ${VER}"
+fi
 
 # ── Build ─────────────────────────────────────────────────────────────────────
 info "Running makepkg ..."

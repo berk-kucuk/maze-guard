@@ -25,6 +25,13 @@ from pathlib import Path
 _SOCK_DIR  = "/run/maze"
 _SOCK_PATH = "/run/maze/maze.sock"
 _GROUP     = "maze"
+# Packet capture runs in a separate, unprivileged service (maze/capture.py,
+# maze-guard-capture.service) as this user, and streams its events here. It is
+# NOT in the maze group — it reaches only the capture socket, never the
+# control socket — and the directory is the helper unit's RuntimeDirectory.
+_CAPTURE_DIR  = "/run/maze-capture"
+_CAPTURE_SOCK = "/run/maze-capture/capture.sock"
+_CAPTURE_USER = "maze-capture"
 # firewall-cmd flags that Maze Guard is allowed to use via the helper.
 # Anything else (panic-on, --direct, --remove-service=ssh, ...) is rejected,
 # so a maze-group member can't brick the system through the socket.
@@ -157,13 +164,16 @@ _SYSCTL_ALLOWED = {
     "net.ipv4.ip_default_ttl":     (32, 255),
     "net.ipv6.conf.all.hop_limit": (32, 255),
     "net.ipv4.tcp_timestamps":     (0, 2),
-    # Retained so a GUI older than this daemon can still restore what it set.
-    "net.ipv4.tcp_window_scaling": (0, 1),
+    # net.ipv4.tcp_window_scaling is gone (audit F104). It was kept only so a
+    # GUI older than this daemon could restore it; no current client sends
+    # it, and leaving it here let anything in the maze group switch window
+    # scaling off system-wide — collapsing throughput — without consent.
 }
 
 # Bumped whenever the request vocabulary changes, so the GUI can tell a daemon
 # that predates a fix from a current one instead of failing obscurely.
-PROTOCOL = 2
+PROTOCOL = 3
+# 3: fw_batch — several firewall-cmd invocations under one consent prompt.
 # systemd units the helper may stop/start (hostname/mDNS hiding).
 #
 # The .socket unit belongs here as much as the service does: it is configured
@@ -179,6 +189,13 @@ _SVC_ACTIONS    = {"stop", "start", "is-active"}
 _FW_UNIT        = "firewalld"
 _FW_SVC_ACTIONS = {"start", "stop", "restart", "is-active", "is-enabled",
                    "enable", "disable"}
+# Actions that leave the host unfiltered, for good or for a while, and so need
+# consent. `restart` belongs here as much as `stop`: firewalld removes its
+# ruleset when it stops (CleanupOnExit=yes) and only rebuilds it on start, so
+# every restart is a window with no filtering — and an unauthenticated one,
+# repeated in a loop, kept the firewall down most of the time without ever
+# asking. Maze Guard itself only sends start and stop (audit F103).
+_FW_SVC_NEEDS_CONSENT = {"stop", "disable", "restart"}
 
 # ── Consent for protection-disabling requests ────────────────────────────────
 # Adding protection is unauthenticated; removing it is not. See
@@ -188,6 +205,14 @@ _POLKIT_ACTION  = "org.mazeguard.disable-protection"
 # gateway, the DNS server) are not "adding protection" and are asked about.
 _POLKIT_ACTION_BLOCK = "org.mazeguard.block-network"
 _AUTH_TIMEOUT   = 60.0     # the user needs time to read the prompt and type
+# Consent prompts are rationed (audit #3). Each one is a pkcheck process held
+# for up to _AUTH_TIMEOUT; unrationed, anything in the maze group could open
+# dozens at once — exhausting the unit's TasksMax so no firewall command could
+# run, and burying the user in dialogs until one got clicked through. One
+# prompt is on screen at a time, and after the user declines one there is a
+# short pause, so the dialog cannot simply be raised again and again.
+_AUTH_COOLDOWN = 5.0
+_consent = {"pending": 0, "declined_at": -_AUTH_COOLDOWN}
 # firewall-cmd arguments that reduce protection, and therefore need consent.
 # Removing a rule is judged by WHAT is being removed, not that a removal is
 # happening: dropping a *source address* rule unblocks an attacker, while
@@ -226,13 +251,18 @@ def _needs_consent(args: list[str]) -> str:
 _FWC_QUERIES = {"--list-all", "--list-rich-rules", "--get-default-zone", "--reload"}
 _FWC_TARGETS = {"--set-target=DROP", "--set-target=default"}
 _FWC_MAX_ARGS = 6
+# Commands one fw_batch may carry: a flush of every block, both spellings of
+# each rule (with and without the log clause), plus the reload.
+_FW_BATCH_MAX = 256
 
 
-def _fwc_check(args) -> tuple[str, str]:
+def _fwc_check(args, iface_zone: str = "") -> tuple[str, str]:
     """Validate one firewall-cmd request. Returns (error, consent_reason).
 
     error is "" when the request is acceptable; consent_reason is "" when it
-    may run without asking the user.
+    may run without asking the user. ``iface_zone`` is the zone firewalld has
+    bound the capture interface to, when it is not one of the built-in names
+    (see _interface_zone); rules may name it as well.
     """
     if (not isinstance(args, list) or not 2 <= len(args) <= _FWC_MAX_ARGS
             or args[0] != "firewall-cmd"
@@ -246,7 +276,8 @@ def _fwc_check(args) -> tuple[str, str]:
     if permanent:
         i += 1
     if i < len(rest) and rest[i] == "--zone":
-        if i + 1 >= len(rest) or rest[i + 1] not in _FWC_SAFE_ZONES:
+        if i + 1 >= len(rest) or not (rest[i + 1] in _FWC_SAFE_ZONES
+                                      or (iface_zone and rest[i + 1] == iface_zone)):
             return "zone not allowed", ""
         i += 2
     tail = rest[i:]
@@ -384,7 +415,8 @@ def _peer_name(writer: asyncio.StreamWriter) -> str:
 
 
 async def _authorized(writer: asyncio.StreamWriter, what: str,
-                      action: str = _POLKIT_ACTION) -> tuple[bool, str]:
+                      action: str = _POLKIT_ACTION,
+                      detail: str = "") -> tuple[bool, str]:
     """Ask polkit whether this caller may turn a protection off.
 
     The socket's group check answers "is this the desktop user?", which is not
@@ -409,11 +441,32 @@ async def _authorized(writer: asyncio.StreamWriter, what: str,
     if start is None:
         return False, "could not identify the calling process"
 
-    r = await _run(
-        ["pkcheck", "--action-id", action,
-         "--process", f"{pid},{start},{uid}", "--allow-user-interaction"],
-        timeout=_AUTH_TIMEOUT,
-    )
+    if _consent["pending"]:
+        _audit(writer, f"REFUSED (another prompt is open): {what}")
+        return False, ("another authorisation request is already waiting for "
+                       "an answer")
+    if time.monotonic() - _consent["declined_at"] < _AUTH_COOLDOWN:
+        _audit(writer, f"REFUSED (a prompt was just declined): {what}")
+        return False, ("an authorisation request was just declined — try "
+                       "again in a few seconds")
+    _consent["pending"] += 1
+    try:
+        # The prompt names exactly what will happen (the policy message
+        # expands $(maze_guard_request)). With a generic text, a prompt that a
+        # background process raised was indistinguishable from the one the
+        # user expected after clicking "Unblock".
+        shown = _prompt_text(detail or what)
+        r = await _run(
+            ["pkcheck", "--action-id", action,
+             "--process", f"{pid},{start},{uid}",
+             "--detail", "maze_guard_request", shown,
+             "--allow-user-interaction"],
+            timeout=_AUTH_TIMEOUT,
+        )
+    finally:
+        _consent["pending"] -= 1
+    if r.returncode != 0:
+        _consent["declined_at"] = time.monotonic()
     if r.returncode == 0:
         _audit(writer, f"authorised: {what}")
         return True, ""
@@ -426,6 +479,34 @@ async def _authorized(writer: asyncio.StreamWriter, what: str,
         return False, ("the Maze Guard polkit action is not installed "
                        "(org.mazeguard.policy) — reinstall the package")
     return False, (err.splitlines()[0] if err else "authorisation was declined")
+
+
+def _prompt_text(text: str) -> str:
+    """What a consent prompt says will happen: one line, printable, bounded.
+    Built from validated rules, but kept tidy for the dialog regardless."""
+    clean = "".join(c if c.isprintable() else " " for c in str(text))
+    clean = " ".join(clean.split())
+    return clean if len(clean) <= 300 else clean[:297] + "..."
+
+
+def _describe_fwc(args: list[str]) -> str:
+    """A person-readable account of one validated firewall-cmd request."""
+    rest = args[1:]
+    zone = rest[rest.index("--zone") + 1] if "--zone" in rest else ""
+    on_zone = f" on zone {zone}" if zone else ""
+    if _FWC_LOWERS_SHIELD in rest:
+        return f"lower the incoming-traffic shield{on_zone}"
+    for flag, verb in (("--remove-rich-rule", "unblock"),
+                       ("--add-rich-rule", "block")):
+        if flag in rest:
+            parsed = _fwc_rule_parse(rest[rest.index(flag) + 1]) or ("", "")
+            kind, value = parsed
+            if kind in ("addr", "mac"):
+                return f"{verb} {value}"
+            port = re.search(r"port=(\d+) protocol=(\w+)", rest[rest.index(flag) + 1])
+            if port:
+                return f"{verb} port {port.group(1)}/{port.group(2)}"
+    return " ".join(rest)
 
 
 def _proc_start_time(pid: int) -> int | None:
@@ -497,6 +578,13 @@ def _peer_allowed(writer: asyncio.StreamWriter) -> bool:
 _PUSH_BUFFER_SOFT = 1 << 20          # 1 MiB queued for one client
 _PUSH_BUFFER_HARD = 8 << 20          # 8 MiB: the client is not reading at all
 _MAX_CLIENTS = 16
+# Connections one process may hold. The GUI needs one; without a per-process
+# cap a single process in the maze group took all _MAX_CLIENTS slots and the
+# GUI could no longer connect at all (audit #3). This does not stop a caller
+# that forks — nothing keyed on the shared desktop uid can — but it makes the
+# lockout take sixteen processes instead of one idle loop.
+_MAX_PER_PROCESS = 4
+_client_pids: dict = {}
 
 
 def _deliver(data: bytes) -> None:
@@ -527,6 +615,26 @@ def _push(event: dict) -> None:
         _loop.call_soon_threadsafe(_deliver, data)
     except Exception:
         pass
+
+
+def _own_macs() -> set[str]:
+    """Hardware addresses of every interface on this host (lower-case).
+
+    Every one, not just the capture interface's: a bridge or a VM tap carries
+    one of our addresses with its own MAC, and that is still us talking.
+    """
+    macs: set[str] = set()
+    try:
+        for entry in Path("/sys/class/net").iterdir():
+            try:
+                mac = (entry / "address").read_text().strip().lower()
+            except OSError:
+                continue
+            if mac and mac != "00:00:00:00:00:00":
+                macs.add(mac)
+    except OSError:
+        pass
+    return macs
 
 
 def _get_iface_ips(iface: str) -> set[str]:
@@ -592,14 +700,15 @@ _SNIFF_BPF = (
 # look identical from the client side and mean opposite things — "nobody is
 # attacking you" versus "you would not know if they were" — so the counters
 # are kept here, where the packets actually arrive, and read back on request.
-_CAPTURE = {"packets": 0, "pushed": 0, "iface": "", "started": 0.0}
+_CAPTURE = {"packets": 0, "pushed": 0, "malformed": 0, "iface": "",
+            "started": 0.0, "source": "", "connected": False}
 
 
-# Ceiling on packets forwarded to clients per second. A scan can arrive far
-# faster than any of this is worth reporting individually; past the ceiling we
-# count instead of forward and publish the count, so the GUI still learns the
-# true volume without the socket becoming the bottleneck.
-_PUSH_RATE_LIMIT = 400
+# Ceilings on packets forwarded to clients per second live in _PushLimits,
+# one per class. A scan can arrive far faster than any of this is worth
+# reporting individually; past a ceiling we count instead of forward and
+# publish the count, so the GUI still learns the true volume without the
+# socket becoming the bottleneck.
 
 # DHCP message types we care about: only a server sends OFFER or ACK, so seeing
 # one from an unexpected address is what identifies a rogue DHCP server.
@@ -610,17 +719,22 @@ _DHCP_TYPES = {"discover": 1, "offer": 2, "request": 3, "decline": 4,
 class _PushLimiter:
     """Token-bucket-ish limiter over one-second windows."""
 
-    def __init__(self, per_second: int):
+    def __init__(self, per_second: int, name: str = ""):
         self._per_second = per_second
+        self._name = name
         self._window = 0.0
         self._sent = 0
         self._dropped = 0
 
-    def allow(self) -> bool:
+    def allow(self, kind: str = "") -> bool:
+        # `kind` is accepted so a single limiter can stand in for _PushLimits.
         now = time.monotonic()
         if now - self._window >= 1.0:
             if self._dropped:
-                _push({"event": "throttled", "dropped": self._dropped})
+                event = {"event": "throttled", "dropped": self._dropped}
+                if self._name:
+                    event["class"] = self._name
+                _push(event)
                 self._dropped = 0
             self._window = now
             self._sent = 0
@@ -631,6 +745,34 @@ class _PushLimiter:
         return False
 
 
+class _PushLimits:
+    """One budget per class of packet, so cheap noise cannot starve the rare
+    packets that matter.
+
+    A single 400/s budget was shared by everything: a SYN flood or an ARP
+    who-has storm used it up, and the forged router advertisement, rogue DHCP
+    offer or ARP reply sent under its cover was counted as "throttled" and
+    never reached a detector (audit #4). Each class now has its own budget;
+    the critical one is small because those packets are rare on a healthy
+    link, and it is never shared with anything an attacker can send in bulk
+    for free.
+    """
+
+    BUDGETS = {
+        "bulk": 400,        # TCP probes, ICMP, our own DNS queries
+        "arp": 200,         # ARP who-has (discovery)
+        "arp_reply": 100,   # ARP is-at, and any claim on our own address
+        "critical": 50,     # router advertisements, DHCP offers/acks
+    }
+
+    def __init__(self):
+        self._limiters = {name: _PushLimiter(rate, name)
+                          for name, rate in self.BUDGETS.items()}
+
+    def allow(self, kind: str = "bulk") -> bool:
+        return self._limiters.get(kind, self._limiters["bulk"]).allow()
+
+
 def _tcp_flag_str(flags) -> str:
     """Normalise scapy's flag field to a stable short string ('S', 'FPU', '')."""
     try:
@@ -639,79 +781,165 @@ def _tcp_flag_str(flags) -> str:
         return ""
 
 
-def _sniff_once(iface: str, limiter: "_PushLimiter", stop_after: int,
+# The only layers the capture handler reads. Everything above them stays raw
+# bytes (audit F101): the BPF filter admits a packet on one header field — a
+# TCP flag byte, one UDP port — and scapy used to dissect whatever the rest of
+# it claimed to be. The other UDP port, or the TCP port, picked one of the
+# parsers scapy.all loads (DNS, NetBIOS/SMB, LDAP, Kerberos, SNMP, VXLAN with a
+# whole frame inside, ...), as root, on every such packet that reached the
+# interface — firewall or not — and handle() never read any of it.
+_DISSECT_LAYERS = (
+    ("scapy.layers.l2", ("Ether", "CookedLinux", "Dot1Q", "Dot1AD", "ARP")),
+    ("scapy.layers.inet", ("IP", "TCP", "UDP", "ICMP")),
+    ("scapy.layers.inet6", ("IPv6", "IPv6ExtHdrFragment", "ICMPv6ND_RA",
+                            "ICMPv6EchoRequest")),
+    ("scapy.layers.dhcp", ("BOOTP", "DHCP")),
+)
+# Link-layer headers a frame may start with before its network layer.
+_LINK_LAYERS = ("Ether", "CookedLinux", "CookedLinuxV2", "Dot1Q", "Dot1AD")
+
+
+def _limit_dissection() -> None:
+    """Make scapy dissect only _DISSECT_LAYERS. Runs after scapy.all is
+    imported, since the filter covers the layers registered at that time."""
+    import importlib
+    from scapy.config import conf
+    try:
+        if conf.layers.filtered:
+            return
+        wanted = []
+        for module, names in _DISSECT_LAYERS:
+            mod = importlib.import_module(module)
+            wanted += [getattr(mod, n) for n in names if hasattr(mod, n)]
+        conf.layers.filter(wanted)
+    except Exception as exc:
+        # A scapy without layer filtering dissects as before: losing the
+        # capture would be worse than parsing more than it needs.
+        print(f"maze-helper: packet dissection not limited: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def _network_layer(pkt):
+    """The layer directly above the frame's own link header(s), or None.
+
+    The handler used to ask scapy's haslayer()/pkt[X], which match a layer at
+    ANY depth. An ARP, DHCP or router advertisement wrapped in a tunnel (VXLAN
+    in UDP 67/68, IPv6-in-IPv4, IP-in-IP) was then published as if seen on
+    this link (audit F102) — forged ARP-poisoning and rogue-DHCP alerts from a
+    host that only had to route a datagram here. Only the outermost network
+    layer is what this link carried.
+    """
+    from scapy.packet import NoPayload
+    layer = pkt
+    while not isinstance(layer, NoPayload) and type(layer).__name__ in _LINK_LAYERS:
+        layer = layer.payload
+    return None if isinstance(layer, NoPayload) else layer
+
+
+def _sniff_once(iface: str, limiter: "_PushLimits | _PushLimiter", stop_after: int,
                 should_stop=None) -> None:
-    from scapy.all import ARP, DHCP, ICMP, IP, IPv6, TCP, UDP, Ether, sniff
+    from scapy.all import ARP, BOOTP, DHCP, ICMP, IP, IPv6, TCP, UDP, Ether, sniff
+    _limit_dissection()
 
     own_ips: set[str] = _get_iface_ips(iface)
+    own_macs: set[str] = _own_macs()
     own_ips_refreshed_at: float = time.monotonic()
 
     def handle(pkt):
-        nonlocal own_ips, own_ips_refreshed_at
+        nonlocal own_ips, own_macs, own_ips_refreshed_at
         _CAPTURE["packets"] += 1
         # Refresh every 60 s — replace (not update) so old-network IPs evict.
         now = time.monotonic()
         if now - own_ips_refreshed_at >= 60:
             own_ips = _get_iface_ips(iface)
+            own_macs = _own_macs()
             own_ips_refreshed_at = now
+        try:
+            _handle_packet(pkt, own_ips)
+        except Exception as exc:
+            # One malformed packet must not end the capture: an exception out
+            # of prn ends sniff(), and the thread then sleeps through a growing
+            # backoff with the detectors blind — a blackout anyone on the link
+            # could trigger at will.
+            _CAPTURE["malformed"] += 1
+            if _CAPTURE["malformed"] <= 5:
+                print(f"maze-helper: skipped a packet the handler could not "
+                      f"read: {exc.__class__.__name__}: {exc}",
+                      file=sys.stderr, flush=True)
 
-        if pkt.haslayer(ARP):
-            arp = pkt[ARP]
-            if arp.psrc in own_ips:
-                return
-            if not limiter.allow():
-                return
+    def _handle_packet(pkt, own_ips):
+        net = _network_layer(pkt)
+
+        if isinstance(net, ARP):
+            arp = net
+            hwsrc = str(arp.hwsrc or "").lower()
+            claims_us = arp.psrc in own_ips
+            if claims_us and (not hwsrc or hwsrc in own_macs):
+                return                  # our own ARP traffic
             # op 1 = who-has (discovery), op 2 = is-at (the spoofing vector).
-            _push({"event": "arp", "op": int(arp.op), "src": arp.psrc,
-                   "mac": arp.hwsrc, "dst": arp.pdst})
+            # A frame naming OUR address with somebody else's MAC used to be
+            # dropped right here as "ours" — yet that is exactly an attacker
+            # impersonating this machine to the gateway (audit #9). It is
+            # passed on, marked, under the reply budget.
+            kind = "arp_reply" if (claims_us or int(arp.op) == 2) else "arp"
+            if not limiter.allow(kind):
+                return
+            event = {"event": "arp", "op": int(arp.op), "src": arp.psrc,
+                     "mac": arp.hwsrc, "dst": arp.pdst}
+            if claims_us:
+                event["own"] = True
+            _push(event)
             return
 
-        if pkt.haslayer(IPv6):
-            _handle_v6(pkt, own_ips, limiter)
+        if isinstance(net, IPv6):
+            _handle_v6(net, own_ips, limiter)
             return
 
-        if not pkt.haslayer(IP):
+        if not isinstance(net, IP):
             return
-        src, dst = pkt[IP].src, pkt[IP].dst
+        ip = net
+        l4 = ip.payload
+        src, dst = ip.src, ip.dst
 
         # DNS is handled before the own-address filter on purpose. Every other
         # packet here is something being done *to* this host, so traffic we
         # sent is noise; a plaintext DNS query is the opposite — the leak that
         # matters is the one leaving this machine, and it carries our address.
-        if pkt.haslayer(UDP) and int(pkt[UDP].dport) == 53:
+        if isinstance(l4, UDP) and int(l4.dport) == 53:
             # Only our own queries. In promiscuous mode we also see the
             # neighbours' DNS, which is neither our business nor our leak.
             if src in own_ips:
-                if limiter.allow():
+                if limiter.allow("bulk"):
                     _push({"event": "dns", "src": src, "dst": dst,
-                           "sport": int(pkt[UDP].sport), "dport": 53,
+                           "sport": int(l4.sport), "dport": 53,
                            "outbound": True})
             return
 
         if src in own_ips:          # our own probes are not attacks on us
             return
 
-        if pkt.haslayer(TCP):
-            if not limiter.allow():
+        if isinstance(l4, TCP):
+            if not limiter.allow("bulk"):
                 return
-            tcp = pkt[TCP]
             # smac: the frame's sender. The IP source is whatever the sender
             # wrote; the engine compares this against the kernel's ARP entry
             # for that IP before it will auto-block anything.
+            smac = pkt.src if isinstance(pkt, Ether) else ""
             _push({"event": "tcp", "src": src, "dst": dst,
-                   "sport": int(tcp.sport), "dport": int(tcp.dport),
-                   "flags": _tcp_flag_str(tcp.flags), "ttl": int(pkt[IP].ttl),
-                   "win": int(tcp.window),
-                   "smac": pkt[Ether].src.lower() if pkt.haslayer(Ether) else ""})
-        elif pkt.haslayer(ICMP):
-            if not limiter.allow():
+                   "sport": int(l4.sport), "dport": int(l4.dport),
+                   "flags": _tcp_flag_str(l4.flags), "ttl": int(ip.ttl),
+                   "win": int(l4.window),
+                   "smac": str(smac or "").lower()})
+        elif isinstance(l4, ICMP):
+            if not limiter.allow("bulk"):
                 return
             _push({"event": "icmp", "src": src, "dst": dst,
-                   "type": int(pkt[ICMP].type), "ttl": int(pkt[IP].ttl)})
-        elif pkt.haslayer(DHCP):
+                   "type": int(l4.type), "ttl": int(ip.ttl)})
+        elif (isinstance(l4, UDP) and isinstance(l4.payload, BOOTP)
+              and isinstance(l4.payload.payload, DHCP)):
             mtype = 0
             server = ""
-            for opt in pkt[DHCP].options:
+            for opt in l4.payload.payload.options:
                 if not isinstance(opt, tuple) or len(opt) < 2:
                     continue
                 if opt[0] == "message-type":
@@ -723,7 +951,7 @@ def _sniff_once(iface: str, limiter: "_PushLimiter", stop_after: int,
                 elif opt[0] == "server_id":
                     server = str(opt[1])
             # 2 = OFFER, 5 = ACK: only a DHCP *server* sends these.
-            if mtype in (2, 5) and limiter.allow():
+            if mtype in (2, 5) and limiter.allow("critical"):
                 _push({"event": "dhcp", "src": src, "mtype": mtype,
                        "server": server,
                        "mac": pkt.src if hasattr(pkt, "src") else ""})
@@ -732,42 +960,44 @@ def _sniff_once(iface: str, limiter: "_PushLimiter", stop_after: int,
           timeout=stop_after, stop_filter=should_stop)
 
 
-def _handle_v6(pkt, own_ips: set, limiter: "_PushLimiter") -> None:
+def _handle_v6(ip6, own_ips: set, limiter: "_PushLimits | _PushLimiter") -> None:
     """Push the IPv6 packets that mean something to a detector.
+
+    ``ip6`` is the frame's outermost IPv6 header, and only what sits directly
+    on it is read — see _network_layer for why not haslayer().
 
     Deliberately narrow, and in the same shape the IPv4 branch uses: the client
     side analyses addresses as opaque strings, so a v6 source flows through the
     scan detector and the dossier without any of them knowing the difference.
     """
-    from scapy.all import IPv6, TCP
+    from scapy.all import TCP
     from scapy.layers.inet6 import ICMPv6ND_RA, ICMPv6EchoRequest
 
-    ip6 = pkt[IPv6]
     src, dst = str(ip6.src), str(ip6.dst)
+    l4 = ip6.payload
 
     # A Router Advertisement is reported whoever sent it — including ourselves
     # in the pathological case — because the question it answers is "how many
     # routers claim this link", and an answer that hides one is useless.
-    if pkt.haslayer(ICMPv6ND_RA):
-        if limiter.allow():
+    if isinstance(l4, ICMPv6ND_RA):
+        if limiter.allow("critical"):
             _push({"event": "ra", "src": src, "dst": dst,
-                   "lifetime": int(getattr(pkt[ICMPv6ND_RA], "routerlifetime", 0)),
-                   "prf": int(getattr(pkt[ICMPv6ND_RA], "prf", 0))})
+                   "lifetime": int(getattr(l4, "routerlifetime", 0)),
+                   "prf": int(getattr(l4, "prf", 0))})
         return
 
     if src in own_ips:
         return
 
-    if pkt.haslayer(TCP):
-        if not limiter.allow():
+    if isinstance(l4, TCP):
+        if not limiter.allow("bulk"):
             return
-        tcp = pkt[TCP]
         _push({"event": "tcp", "src": src, "dst": dst,
-               "sport": int(tcp.sport), "dport": int(tcp.dport),
-               "flags": _tcp_flag_str(tcp.flags), "ttl": int(ip6.hlim),
-               "win": int(tcp.window), "v6": True})
-    elif pkt.haslayer(ICMPv6EchoRequest):
-        if limiter.allow():
+               "sport": int(l4.sport), "dport": int(l4.dport),
+               "flags": _tcp_flag_str(l4.flags), "ttl": int(ip6.hlim),
+               "win": int(l4.window), "v6": True})
+    elif isinstance(l4, ICMPv6EchoRequest):
+        if limiter.allow("bulk"):
             _push({"event": "icmp", "src": src, "dst": dst,
                    "type": 8, "ttl": int(ip6.hlim), "v6": True})
 
@@ -825,7 +1055,7 @@ def _sniff_thread(iface: str) -> None:
     What bounds it is a `stop_filter` that notices the change, with a long
     timeout behind it; see _SLICE_SECONDS for why not a short timeout alone.
     """
-    limiter = _PushLimiter(_PUSH_RATE_LIMIT)
+    limiter = _PushLimits()
     current = iface
     backoff = 1.0
     _CAPTURE["started"] = time.monotonic()
@@ -938,6 +1168,54 @@ def _fw_unit_installed() -> bool:
                for d in ("/etc/systemd/system", "/usr/lib/systemd/system"))
 
 
+async def _fwc_check_live(args) -> tuple[str, str]:
+    """_fwc_check, also accepting the capture interface's own zone when it is
+    not a built-in name (asks firewalld only then, and only when running)."""
+    err, consent_for = _fwc_check(args)
+    if (err == "zone not allowed"
+            and _IFACE_NAME_RE.fullmatch(str(_CAPTURE.get("iface") or ""))
+            and await _firewalld_active()):
+        err, consent_for = _fwc_check(args, await _interface_zone())
+    return err, consent_for
+
+
+# firewalld zone names: letters, digits, '_', '-' and '+', at most 17 chars.
+_ZONE_NAME_RE = re.compile(r"[A-Za-z0-9_+-]{1,17}")
+_IFACE_NAME_RE = re.compile(r"[A-Za-z0-9_.:@][A-Za-z0-9_.:@-]{0,14}")
+
+
+async def _interface_zone() -> str:
+    """The zone firewalld has bound the capture interface to, or "" for the
+    default zone.
+
+    Everything used to be read from and written to the DEFAULT zone. When
+    NetworkManager binds the connection to another zone ("home" while the
+    default is "public", say), packets arriving on the interface are filtered
+    by THAT zone: blocks and the inbound shield went into a zone no traffic
+    used, while the interface reported them in force (audit #5).
+
+    Only call while firewalld is running; firewall-cmd waits on D-Bus
+    activation otherwise.
+    """
+    iface = str(_CAPTURE.get("iface") or "")
+    if not _IFACE_NAME_RE.fullmatch(iface):
+        return ""
+    cached = _fw_cached(f"zone:{iface}")
+    if cached is not None:
+        return cached.get("zone", "")
+    r = await _run(["firewall-cmd", f"--get-zone-of-interface={iface}"],
+                   timeout=10.0)
+    name = r.stdout.strip()
+    # "no zone" (exit 2) means unbound: the default zone applies.
+    zone = name if r.returncode == 0 and _ZONE_NAME_RE.fullmatch(name) else ""
+    _fw_remember(f"zone:{iface}", {"zone": zone})
+    return zone
+
+
+def _list_all_args(zone: str) -> list[str]:
+    return ["firewall-cmd", "--list-all"] + ([f"--zone={zone}"] if zone else [])
+
+
 async def _firewalld_active() -> bool:
     """Cheap, D-Bus-free check that firewalld is up.
 
@@ -1005,7 +1283,7 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
         elif not await _firewalld_active():
             resp.update(ok=True, data="", err="firewalld is not running")
         else:
-            r = await _run(["firewall-cmd", "--list-all"])
+            r = await _run(_list_all_args(await _interface_zone()))
             resp.update(ok=(r.returncode == 0 or r.returncode == 252),
                         data=r.stdout)
             _fw_remember("list_all", {k: resp[k] for k in ("ok", "data")})
@@ -1015,7 +1293,7 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
         # see _fwc_check. Anything else (panic-on, --direct, a second action
         # smuggled after a legal one) is refused before anything runs.
         args = req.get("args", [])
-        err, consent_for = _fwc_check(args)
+        err, consent_for = await _fwc_check_live(args)
         if err:
             resp["err"] = err
         else:
@@ -1023,7 +1301,8 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
             action = (_POLKIT_ACTION_BLOCK if consent_for.startswith("block")
                       else _POLKIT_ACTION)
             allowed, why = ((True, "") if not consent_for else
-                            await _authorized(writer, consent_for, action))
+                            await _authorized(writer, consent_for, action,
+                                              _describe_fwc(args)))
             if not allowed:
                 resp["err"] = why
             elif not await _firewalld_active():
@@ -1034,8 +1313,59 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
                             err=r.stderr.strip())
                 _fw_forget()
 
-    elif cmd == "fw_list" and _fw_cached("list") is not None:
-        resp.update(_fw_cached("list"))
+    elif cmd == "fw_batch":
+        # Several firewall-cmd requests — each validated exactly as fw_cmd
+        # validates one — under ONE consent prompt per polkit action. Without
+        # it, a single user action made of several removals (unblock an
+        # address and its MAC, clear every block) could only be done with one
+        # prompt per rule, which is why the policy used auth_admin_keep — and
+        # that cached consent for every process in the session (audit #2).
+        batch = req.get("cmds")
+        if not isinstance(batch, list) or not 1 <= len(batch) <= _FW_BATCH_MAX:
+            resp["err"] = f"fw_batch takes 1-{_FW_BATCH_MAX} commands"
+        else:
+            # polkit action -> (why consent is needed, what exactly happens)
+            reasons: dict[str, tuple[list[str], list[str]]] = {}
+            for args in batch:
+                err, consent_for = await _fwc_check_live(args)
+                if err:
+                    resp["err"] = err
+                    break
+                if consent_for:
+                    action = (_POLKIT_ACTION_BLOCK if consent_for.startswith("block")
+                              else _POLKIT_ACTION)
+                    why_list, items = reasons.setdefault(action, ([], []))
+                    why_list.append(consent_for)
+                    items.append(_describe_fwc(args))
+            if "err" not in resp:
+                for args in batch:
+                    _audit(writer, f"fw_batch {' '.join(args[1:])}")
+                for action, (why_list, items) in reasons.items():
+                    allowed, why = await _authorized(
+                        writer, ", ".join(dict.fromkeys(why_list)), action,
+                        ", ".join(dict.fromkeys(items)))
+                    if not allowed:
+                        resp["err"] = why
+                        break
+            if "err" not in resp:
+                if not await _firewalld_active():
+                    resp["err"] = "firewalld is not running"
+                else:
+                    results, errors = [], []
+                    for args in batch:
+                        r = await _run(args, timeout=20.0)
+                        ok = r.returncode == 0 or r.returncode == 252
+                        results.append(ok)
+                        if not ok and r.stderr.strip():
+                            errors.append(r.stderr.strip().splitlines()[0])
+                    _fw_forget()
+                    resp.update(ok=any(results), data=results,
+                                err="; ".join(errors[:3]))
+
+    elif cmd == "fw_list" and (hit := _fw_cached("list")) is not None:
+        # One read: checking and then reading again could straddle the TTL,
+        # and dict.update(None) raised as an "internal error".
+        resp.update(hit)
 
     elif cmd == "fw_list":
         import re as _re
@@ -1048,6 +1378,11 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
                                  r'[0-9a-fA-F]{2})"?')
             port_re = _re.compile(r'port port="?(\d+)"? protocol="?(tcp|udp)"?')
             for line in r.stdout.splitlines():
+                # Only drop rules are blocks. Anything else in the zone — the
+                # user's own accept rules, a forward-port — used to be listed
+                # (and counted on the dashboard) as a blocked address or port.
+                if not line.rstrip().endswith(" drop"):
+                    continue
                 m = ip_re.search(line)
                 if m:
                     data["ips"].append(m.group(1))
@@ -1062,8 +1397,8 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
         resp.update(ok=True, data=data)
         _fw_remember("list", {"ok": True, "data": data})
 
-    elif cmd == "fw_state" and _fw_cached("state") is not None:
-        resp.update(_fw_cached("state"))
+    elif cmd == "fw_state" and (hit := _fw_cached("state")) is not None:
+        resp.update(hit)
 
     elif cmd == "fw_state":
         # One round-trip snapshot of everything the UI needs to render
@@ -1088,10 +1423,12 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
             r = await _run(["systemctl", "is-enabled", _FW_UNIT], timeout=5.0)
             state["enabled"] = r.stdout.strip() == "enabled"
             if state["running"]:
-                # `--list-all` describes the default zone and names it on its
-                # first line ("public (default, active)"), so a separate
-                # --get-default-zone process is one interpreter start wasted.
-                r = await _run(["firewall-cmd", "--list-all"])
+                # `--list-all` describes the zone and names it on its first
+                # line ("public (default, active)"), so a separate zone query
+                # is one interpreter start wasted. The zone is the capture
+                # interface's when it is bound to one — that is the zone its
+                # traffic meets — and the default zone otherwise.
+                r = await _run(_list_all_args(await _interface_zone()))
                 lines = r.stdout.splitlines()
                 if lines:
                     state["zone"] = lines[0].strip().split()[0] if lines[0].strip() else ""
@@ -1119,9 +1456,10 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
             query = action.startswith("is-")
             if not query:
                 _audit(writer, f"fw_service {action} {_FW_UNIT}")
-            allowed, why = ((True, "") if action not in ("stop", "disable")
-                            else await _authorized(writer,
-                                                   f"{action} the firewall"))
+            allowed, why = ((True, "") if action not in _FW_SVC_NEEDS_CONSENT
+                            else await _authorized(
+                                writer, f"{action} the firewall",
+                                detail=f"{action} the firewall (firewalld)"))
             if not allowed:
                 resp["err"] = why
             else:
@@ -1159,14 +1497,13 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
 
         def _collect() -> list[dict]:
             from maze.protection.process_map import (
-                _read_proc_net_tcp, _build_inode_map, _unwrap_mapped)
+                _read_proc_net_tcp, _build_inode_map, _unwrap_mapped,
+                _is_local_peer)
             inode_map = _build_inode_map()
             conns = []
             for entry in _read_proc_net_tcp():
                 rip = _unwrap_mapped(entry["remote_ip"])
-                if rip in ("0.0.0.0", "::", "::ffff:0.0.0.0"):
-                    continue
-                if rip.startswith("127."):
+                if _is_local_peer(rip):
                     continue
                 res = inode_map.get(entry["inode"])
                 if not res:
@@ -1197,6 +1534,10 @@ async def _dispatch(req: dict, writer: asyncio.StreamWriter) -> dict:
 
     elif cmd == "capture_stats":
         stats = dict(_CAPTURE)
+        if stats.get("source") == "service" and not stats.get("connected"):
+            # The capture service is not running: say so plainly. Counters
+            # from a previous connection would read as "a quiet network".
+            stats["error"] = "the packet capture service is not connected"
         stats["uptime_s"] = (round(time.monotonic() - stats["started"], 1)
                              if stats["started"] else 0.0)
         stats.pop("started", None)
@@ -1244,8 +1585,15 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
         _audit(writer, "refusing connection: too many clients")
         writer.close()
         return
+    pid = _peer_cred(writer)[0] if writer is not None else -1
+    if pid > 0 and sum(1 for w in _clients
+                       if _client_pids.get(id(w)) == pid) >= _MAX_PER_PROCESS:
+        _audit(writer, "refusing connection: too many from one process")
+        writer.close()
+        return
 
     _clients.append(writer)
+    _client_pids[id(writer)] = pid
     # Requests run concurrently, but only a few at a time. Answering them one
     # after another meant a single slow command (a systemctl start, a firewalld
     # that has gone away) stalled every later request on the connection, and the
@@ -1316,6 +1664,7 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
             task.cancel()
         if writer in _clients:
             _clients.remove(writer)
+        _client_pids.pop(id(writer), None)
         writer.close()
 
 
@@ -1344,6 +1693,232 @@ def _setup_socket_perms(sock_path: str) -> None:
             pass
     # No group and not launched via sudo — leave it owner-only (root).
     os.chmod(sock_path, 0o600)
+
+
+# ── Events from the capture service ──────────────────────────────────────────
+# The capture service parses hostile traffic; if it were compromised, what it
+# sends here is the next thing an attacker controls. So nothing is relayed as
+# received: each event is rebuilt field by field from a fixed schema, with
+# types, ranges and lengths checked, and anything else is dropped. A
+# compromised capture can still lie about what it saw — as anyone on the link
+# can by sending packets — but it cannot hand a client anything a packet could
+# not have produced.
+
+def _cap_ip(value) -> str | None:
+    if not isinstance(value, str) or len(value) > 45:
+        return None
+    try:
+        return str(ipaddress.ip_address(value.split("%", 1)[0]))
+    except ValueError:
+        return None
+
+
+_CAP_MAC_RE = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+
+
+def _cap_mac(value, allow_empty: bool = True) -> str | None:
+    if value == "" and allow_empty:
+        return ""
+    if isinstance(value, str) and _CAP_MAC_RE.fullmatch(value):
+        return value.lower()
+    return None
+
+
+def _cap_int(value, lo: int, hi: int) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if lo <= value <= hi else None
+
+
+def _valid_capture_event(ev) -> dict | None:
+    """The event, rebuilt from the schema, or None if it does not fit."""
+    if not isinstance(ev, dict):
+        return None
+    kind = ev.get("event")
+    out: dict = {"event": kind}
+
+    def need(name, value):
+        if value is None:
+            raise ValueError(name)
+        out[name] = value
+
+    try:
+        if kind == "arp":
+            need("op", _cap_int(ev.get("op"), 1, 2))
+            need("src", _cap_ip(ev.get("src")))
+            need("mac", _cap_mac(ev.get("mac")))
+            need("dst", _cap_ip(ev.get("dst")))
+            if ev.get("own") is True:
+                out["own"] = True
+        elif kind == "tcp":
+            need("src", _cap_ip(ev.get("src")))
+            need("dst", _cap_ip(ev.get("dst")))
+            need("sport", _cap_int(ev.get("sport"), 0, 65535))
+            need("dport", _cap_int(ev.get("dport"), 0, 65535))
+            flags = ev.get("flags")
+            need("flags", flags if isinstance(flags, str)
+                 and re.fullmatch(r"[FSRPAUECN]{0,9}", flags) else None)
+            need("ttl", _cap_int(ev.get("ttl"), 0, 255))
+            need("win", _cap_int(ev.get("win"), 0, 65535))
+            if "smac" in ev:
+                need("smac", _cap_mac(ev.get("smac")))
+            if ev.get("v6") is True:
+                out["v6"] = True
+        elif kind == "icmp":
+            need("src", _cap_ip(ev.get("src")))
+            need("dst", _cap_ip(ev.get("dst")))
+            need("type", _cap_int(ev.get("type"), 0, 255))
+            need("ttl", _cap_int(ev.get("ttl"), 0, 255))
+            if ev.get("v6") is True:
+                out["v6"] = True
+        elif kind == "dhcp":
+            need("src", _cap_ip(ev.get("src")))
+            need("mtype", _cap_int(ev.get("mtype"), 1, 255))
+            server = ev.get("server", "")
+            need("server", "" if server == "" else _cap_ip(server))
+            need("mac", _cap_mac(ev.get("mac")))
+        elif kind == "dns":
+            need("src", _cap_ip(ev.get("src")))
+            need("dst", _cap_ip(ev.get("dst")))
+            need("sport", _cap_int(ev.get("sport"), 0, 65535))
+            need("dport", _cap_int(ev.get("dport"), 53, 53))
+            out["outbound"] = True
+        elif kind == "ra":
+            need("src", _cap_ip(ev.get("src")))
+            need("dst", _cap_ip(ev.get("dst")))
+            need("lifetime", _cap_int(ev.get("lifetime"), 0, 65535))
+            need("prf", _cap_int(ev.get("prf"), 0, 3))
+        elif kind == "throttled":
+            need("dropped", _cap_int(ev.get("dropped"), 0, 10 ** 9))
+            name = ev.get("class", "")
+            if name:
+                need("class", name if name in _PushLimits.BUDGETS else None)
+        elif kind in ("error", "iface"):
+            for key in (("msg",) if kind == "error" else ("iface", "was")):
+                text = ev.get(key, "")
+                if not isinstance(text, str):
+                    return None
+                out[key] = _prompt_text(text)[:200]
+        else:
+            return None
+    except ValueError:
+        return None
+    return out
+
+
+def _capture_uid() -> int | None:
+    try:
+        import pwd
+        return pwd.getpwnam(_CAPTURE_USER).pw_uid
+    except Exception:
+        return None
+
+
+_capture_writer: list = []         # the one capture connection, if any
+
+
+async def _handle_capture(reader: asyncio.StreamReader,
+                          writer: asyncio.StreamWriter) -> None:
+    """Receive the capture service's event stream and relay what is valid."""
+    uid = _peer_uid(writer)
+    if uid < 0 or (uid != 0 and uid != _capture_uid()):
+        writer.close()
+        return
+    # One capture at a time: a newer connection replaces an older one (a
+    # restarted service), rather than two streams doubling every event.
+    for old in list(_capture_writer):
+        old.close()
+    _capture_writer[:] = [writer]
+    _CAPTURE.update(connected=True, source="service")
+    if not _CAPTURE.get("started"):
+        _CAPTURE["started"] = time.monotonic()
+    rejected = 0
+    try:
+        while True:
+            try:
+                raw = await reader.readline()
+            except ValueError:            # a line past the stream limit
+                break
+            if not raw:
+                break
+            try:
+                ev = json.loads(raw)
+            except (ValueError, RecursionError):
+                rejected += 1
+                continue
+            if isinstance(ev, dict) and ev.get("event") == "_stats":
+                for key in ("packets", "malformed", "dropped"):
+                    value = _cap_int(ev.get(key), 0, 2 ** 62)
+                    if value is not None:
+                        _CAPTURE[key] = value
+                iface = ev.get("iface", "")
+                if isinstance(iface, str) and _IFACE_NAME_RE.fullmatch(iface) \
+                        and Path("/sys/class/net", iface).exists():
+                    _CAPTURE["iface"] = iface
+                continue
+            event = _valid_capture_event(ev)
+            if event is None:
+                rejected += 1
+                if rejected <= 5:
+                    print(f"maze-helper: rejected an event from the capture "
+                          f"service: {str(ev)[:120]}", file=sys.stderr, flush=True)
+                continue
+            _push(event)
+    except (ConnectionResetError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        if writer in _capture_writer:
+            _capture_writer.remove(writer)
+            _CAPTURE["connected"] = False
+        writer.close()
+
+
+def _ensure_capture_dir() -> None:
+    """/run/maze-capture: root:maze-capture 0750, so the capture user can reach
+    its socket and nothing else can. systemd creates it (RuntimeDirectory=);
+    this sets the group, and creates it when run outside systemd."""
+    Path(_CAPTURE_DIR).mkdir(parents=True, exist_ok=True)
+    try:
+        import grp
+        gid = grp.getgrnam(_CAPTURE_USER).gr_gid
+        os.chown(_CAPTURE_DIR, 0, gid)
+        os.chmod(_CAPTURE_DIR, 0o750)
+    except Exception:
+        os.chmod(_CAPTURE_DIR, 0o700)
+
+
+async def _serve_capture():
+    """Listen for the capture service. Returns the server, or None."""
+    try:
+        _ensure_capture_dir()
+        try:
+            os.unlink(_CAPTURE_SOCK)
+        except FileNotFoundError:
+            pass
+        old_umask = os.umask(0o117)
+        try:
+            server = await asyncio.start_unix_server(_handle_capture, _CAPTURE_SOCK)
+        finally:
+            os.umask(old_umask)
+        import grp
+        try:
+            os.chown(_CAPTURE_SOCK, 0, grp.getgrnam(_CAPTURE_USER).gr_gid)
+            os.chmod(_CAPTURE_SOCK, 0o660)
+        except KeyError:
+            os.chmod(_CAPTURE_SOCK, 0o600)
+        return server
+    except Exception as exc:
+        print(f"maze-helper: capture socket unavailable: {exc}",
+              file=sys.stderr, flush=True)
+        _push({"event": "error", "msg": f"capture socket unavailable: {exc}"})
+        return None
+
+
+def _in_process_capture() -> bool:
+    """Capture inside this (root) process only in legacy sudo mode, or when
+    explicitly asked. The systemd unit gives the helper neither CAP_NET_RAW
+    nor AF_PACKET; capture is the capture service's job."""
+    return bool(_owner_uid) or os.environ.get("MAZE_GUARD_INPROCESS_CAPTURE") == "1"
 
 
 def _ensure_sock_dir() -> None:
@@ -1379,7 +1954,16 @@ async def _serve(sock_path: str, iface: str) -> None:
 
     _setup_socket_perms(sock_path)
 
-    threading.Thread(target=_sniff_thread, args=(iface,), daemon=True).start()
+    capture_server = None
+    if _in_process_capture():
+        _CAPTURE["source"] = "in-process"
+        threading.Thread(target=_sniff_thread, args=(iface,), daemon=True).start()
+    else:
+        # Packets are parsed by the unprivileged capture service; this
+        # process only receives its events (audit #6).
+        _CAPTURE["source"] = "service"
+        _CAPTURE["iface"] = iface
+        capture_server = await _serve_capture()
 
     # systemd: report ready, then keep proving the event loop is alive. The
     # watchdog ping comes from the loop itself, so a helper that is running
@@ -1406,8 +1990,10 @@ async def _serve(sock_path: str, iface: str) -> None:
         # SIGKILL ("State 'stop-sigterm' timed out"). Closing a client ends its
         # _handle loop, which cancels its in-flight requests and, through
         # _run, kills their child processes.
-        for w in list(_clients):
+        for w in list(_clients) + list(_capture_writer):
             w.close()
+        if capture_server is not None:
+            capture_server.close()
         watchdog.cancel()
         _sd_notify("STOPPING=1")
 

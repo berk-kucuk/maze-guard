@@ -12,10 +12,15 @@
   harmless and stays unauthenticated; taking protection away is what this action
   gates. Malware can raise the prompt, but it cannot answer it.
 
-  allow_active uses auth_admin_keep so that a single confirmation covers an
-  operation made up of several privileged steps (clearing every block rule is
-  one user action but many rule removals). The cache is per-session and
-  short-lived, which is the same trade every polkit-driven settings panel makes.
+  allow_active is auth_admin, NOT auth_admin_keep. polkit keeps a "keep"
+  authorisation for the whole login session, not for the process that asked:
+  after the user confirmed one unblock, anything else running as them could
+  stop the firewall without a prompt for the next few minutes (audit #2).
+  An operation made of several privileged steps (clearing every block, an
+  address and its MAC) goes to the helper as one fw_batch, which asks once.
+
+  Each prompt names the exact request: the helper passes it as the detail
+  maze_guard_request, which the messages below expand.
 -->
 <policyconfig>
   <vendor>Maze Guard</vendor>
@@ -24,13 +29,13 @@
   <action id="org.mazeguard.disable-protection">
     <description>Turn off a Maze Guard protection</description>
     <description xml:lang="tr">Maze Guard korumasını kapat</description>
-    <message>Authentication is required to turn off a network protection: stopping the firewall, lowering the incoming-traffic shield, or removing a block on an attacker.</message>
-    <message xml:lang="tr">Bir ağ korumasını kapatmak için kimlik doğrulaması gerekiyor: güvenlik duvarını durdurmak, gelen trafik kalkanını indirmek veya bir saldırganın engelini kaldırmak.</message>
+    <message>Maze Guard is asking to turn off a network protection: $(maze_guard_request). Authenticate only if you just asked for this.</message>
+    <message xml:lang="tr">Maze Guard bir ağ korumasını kapatmak istiyor: $(maze_guard_request). Yalnızca bunu az önce siz istediyseniz kimlik doğrulayın.</message>
     <icon_name>security-high</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -44,13 +49,13 @@
   <action id="org.mazeguard.block-network">
     <description>Block a network range or this machine's gateway</description>
     <description xml:lang="tr">Bir ağ aralığını veya bu makinenin ağ geçidini engelle</description>
-    <message>Authentication is required to block a whole address range or this machine's own gateway or DNS server, which can cut this computer off its network.</message>
-    <message xml:lang="tr">Bütün bir adres aralığını ya da bu makinenin ağ geçidini veya DNS sunucusunu engellemek için kimlik doğrulaması gerekiyor; bu, bilgisayarın ağ bağlantısını kesebilir.</message>
+    <message>Maze Guard is asking to block a whole address range or this machine's own gateway or DNS server, which can cut this computer off its network: $(maze_guard_request). Authenticate only if you just asked for this.</message>
+    <message xml:lang="tr">Maze Guard bütün bir adres aralığını ya da bu makinenin ağ geçidini veya DNS sunucusunu engellemek istiyor; bu, bilgisayarın ağ bağlantısını kesebilir: $(maze_guard_request). Yalnızca bunu az önce siz istediyseniz kimlik doğrulayın.</message>
     <icon_name>security-high</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 </policyconfig>

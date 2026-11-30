@@ -220,6 +220,21 @@ class FirewallPageTests(GuiTestBase):
         view._ip_table.cellWidget(0, 2).click()
         self.assertTrue(await until(lambda: not self.fw.has("192.168.1.77")))
         self.assertIn("remove a block on an attacker", self.helper.consent_asked)
+        # Address and MAC, both rule spellings, and the reload: ONE prompt.
+        # The policy asks on every request now (no auth_admin_keep), so one
+        # click must be one request (#2).
+        self.assertEqual(len(self.helper.consent_asked), 1, self.helper.consent_asked)
+
+    async def test_clearing_every_block_asks_once(self):
+        view = await self.page("firewall_view")
+        for ip in ("192.168.1.81", "192.168.1.82", "192.168.1.83"):
+            view._ip_input.setText(ip)
+            view._add_ip()
+            self.assertTrue(await until(lambda ip=ip: self.fw.has(ip)))
+        self.helper.consent_asked.clear()
+        await self.engine.flush_fw()
+        self.assertFalse(self.fw.has("192.168.1.8"))
+        self.assertEqual(len(self.helper.consent_asked), 1, self.helper.consent_asked)
 
     async def test_ipv6_and_ranges_are_accepted_but_too_broad_is_refused(self):
         view = await self.page("firewall_view")
@@ -453,6 +468,22 @@ class NotificationTests(GuiTestBase):
         self.assertIn("blocked the source automatically", body)
         self.assertEqual(context, "threats")
 
+    async def test_a_block_skipped_for_the_hourly_limit_is_not_announced_as_blocked(self):
+        """Past the hourly limit the engine declines to block, and the popup
+        used to say "Attack blocked" anyway (F305)."""
+        import time as _time
+        from maze.core.engine import _AUTO_BLOCK_LIMIT
+        self.engine._auto_blocks = [_time.monotonic()] * _AUTO_BLOCK_LIMIT
+        await self.scan("192.168.1.69")
+        await asyncio.sleep(0.4)
+        self.assertFalse(self.fw.has("192.168.1.69"))
+        self.assertTrue(self.popups)
+        for kind, title, body, _ctx in self.popups:
+            self.assertNotIn("blocked", title.lower(), self.popups)
+            self.assertNotIn("blocked the source automatically", body)
+        self.assertTrue(any("Not auto-blocking" in p[2] for p in self.popups),
+                        self.popups)
+
     async def test_without_auto_block_the_attack_still_pops(self):
         self.cfg.auto_block = False
         await self.scan("192.168.1.67")
@@ -602,7 +633,7 @@ class OverviewTests(GuiTestBase):
 
     async def test_an_outdated_helper_is_called_out(self):
         view = await self.page("dash_view")
-        self.assertEqual(await self.helper.version(), 2)
+        self.assertEqual(await self.helper.version(), 3)
         self.assertFalse(self.helper.outdated)
         self.helper.protocol = 0                 # a daemon that predates "version"
         await view._refresh_async()

@@ -43,6 +43,7 @@ class Harness:
     def __init__(self, consent: bool = True, peer_uid: int = 1000):
         self.ran: list[list[str]] = []
         self.consent_asked: list[tuple[str, str]] = []
+        self.details: list[str] = []
         self.consent = consent
         self.peer_uid = peer_uid
 
@@ -52,8 +53,9 @@ class Harness:
             return H._Completed(0, "active")
         return H._Completed(0, "")
 
-    async def _authorized(self, _writer, what, action=H._POLKIT_ACTION):
+    async def _authorized(self, _writer, what, action=H._POLKIT_ACTION, detail=""):
         self.consent_asked.append((what, action))
+        self.details.append(detail)
         return (True, "") if self.consent else (False, "declined")
 
     def dispatch(self, req):
@@ -258,6 +260,260 @@ class ServiceControlTests(unittest.TestCase):
             self.assertFalse(h.dispatch({"cmd": "fw_service", "action": action})["ok"])
         self.assertEqual(h.ran, [])
 
+    def test_restarting_the_firewall_asks_like_stopping_it(self):
+        """A restart stops firewalld first, and its ruleset with it: looping
+        restarts kept the host unfiltered without the stop's consent (F103)."""
+        h = Harness(consent=False)
+        self.assertFalse(h.dispatch({"cmd": "fw_service", "action": "restart"})["ok"])
+        self.assertEqual(h.ran, [])
+        self.assertEqual(len(h.consent_asked), 1)
+
+    def test_starting_and_querying_the_firewall_do_not_ask(self):
+        h = Harness(consent=False)
+        for action in ("start", "enable", "is-active", "is-enabled"):
+            self.assertTrue(h.dispatch({"cmd": "fw_service", "action": action})["ok"],
+                            action)
+        self.assertEqual(h.consent_asked, [])
+
+
+class ConsentRationingTests(unittest.TestCase):
+    """One prompt at a time, and a pause after a refusal (#3)."""
+
+    def setUp(self):
+        self._saved = dict(H._consent)
+        H._consent.update(pending=0, declined_at=-H._AUTH_COOLDOWN)
+        self.ran: list[list[str]] = []
+        self.answer = 0
+
+    def tearDown(self):
+        H._consent.clear()
+        H._consent.update(self._saved)
+
+    def _ask(self, n: int = 1, slow: bool = False):
+        async def fake_run(args, timeout=10.0):
+            self.ran.append(list(args))
+            if slow:
+                await asyncio.sleep(0.05)
+            return H._Completed(self.answer, "", "" if self.answer == 0 else "no")
+
+        async def scenario():
+            return await asyncio.gather(*[H._authorized(None, "stop the firewall")
+                                          for _ in range(n)])
+
+        with unittest.mock.patch.object(H, "_run", fake_run), \
+             unittest.mock.patch.object(H, "_peer_cred", lambda _w: (4242, 1000)), \
+             unittest.mock.patch.object(H, "_proc_start_time", lambda _p: 1), \
+             unittest.mock.patch.object(H.shutil, "which", lambda _n: "/usr/bin/pkcheck"), \
+             unittest.mock.patch.object(H, "_audit", lambda *_a: None):
+            return asyncio.run(scenario())
+
+    def test_only_one_prompt_is_open_at_a_time(self):
+        results = self._ask(n=10, slow=True)
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(sum(1 for ok, _ in results if ok), 1)
+        self.assertTrue(any("already waiting" in why for _, why in results))
+        self.assertEqual(H._consent["pending"], 0)
+
+    def test_a_declined_prompt_is_not_raised_again_at_once(self):
+        self.answer = 1
+        self.assertFalse(self._ask()[0][0])
+        ok, why = self._ask()[0]
+        self.assertFalse(ok)
+        self.assertIn("just declined", why)
+        self.assertEqual(len(self.ran), 1)
+
+    def test_the_prompt_carries_the_request(self):
+        async def ask():
+            return await H._authorized(None, "remove a block on an attacker",
+                                       H._POLKIT_ACTION, "unblock 192.168.1.66")
+
+        async def fake_run(args, timeout=10.0):
+            self.ran.append(list(args))
+            return H._Completed(0)
+
+        with unittest.mock.patch.object(H, "_run", fake_run), \
+             unittest.mock.patch.object(H, "_peer_cred", lambda _w: (4242, 1000)), \
+             unittest.mock.patch.object(H, "_proc_start_time", lambda _p: 1), \
+             unittest.mock.patch.object(H.shutil, "which", lambda _n: "/usr/bin/pkcheck"), \
+             unittest.mock.patch.object(H, "_audit", lambda *_a: None):
+            self.assertTrue(asyncio.run(ask())[0])
+        argv = self.ran[0]
+        i = argv.index("--detail")
+        self.assertEqual(argv[i + 1:i + 3], ["maze_guard_request", "unblock 192.168.1.66"])
+
+    def test_an_approved_prompt_leaves_no_pause(self):
+        self.assertTrue(self._ask()[0][0])
+        self.assertTrue(self._ask()[0][0])
+        self.assertEqual(len(self.ran), 2)
+
+
+class InterfaceZoneTests(unittest.TestCase):
+    """Rules and state follow the zone the capture interface is bound to (#5)."""
+
+    def setUp(self):
+        self._iface = H._CAPTURE.get("iface", "")
+        H._CAPTURE["iface"] = "wlan0"
+
+    def tearDown(self):
+        H._CAPTURE["iface"] = self._iface
+        H._fw_forget()
+
+    def _harness(self, zone_answer: tuple[int, str]):
+        h = Harness()
+
+        async def run(args, timeout=10.0):
+            h.ran.append(list(args))
+            if args[:2] == ["systemctl", "is-active"]:
+                return H._Completed(0, "active")
+            if args[1:2] == ["--get-zone-of-interface=wlan0"]:
+                return H._Completed(zone_answer[0], zone_answer[1])
+            if "--list-all" in args:
+                zone = next((a.split("=", 1)[1] for a in args
+                             if a.startswith("--zone=")), "public")
+                return H._Completed(0, f"{zone} (active)\n  target: default\n")
+            return H._Completed(0, "")
+        h._run = run
+        return h
+
+    def test_state_reads_the_interface_zone(self):
+        h = self._harness((0, "home\n"))
+        state = h.dispatch({"cmd": "fw_state", "id": 1})["data"]
+        self.assertEqual(state["zone"], "home")
+        self.assertIn(["firewall-cmd", "--list-all", "--zone=home"], h.ran)
+
+    def test_an_unbound_interface_falls_back_to_the_default_zone(self):
+        h = self._harness((2, "no zone\n"))
+        state = h.dispatch({"cmd": "fw_state", "id": 1})["data"]
+        self.assertEqual(state["zone"], "public")
+        self.assertIn(["firewall-cmd", "--list-all"], h.ran)
+
+    def test_a_custom_zone_is_accepted_only_when_it_is_the_interfaces(self):
+        h = self._harness((0, "nm-shared\n"))
+        self.assertTrue(h.fw("--permanent", "--zone", "nm-shared",
+                             "--add-rich-rule", ADDR_RULE)["ok"])
+        h = self._harness((0, "nm-shared\n"))
+        self.assertFalse(h.fw("--permanent", "--zone", "libvirt",
+                              "--add-rich-rule", ADDR_RULE)["ok"])
+
+    def test_a_hostile_zone_answer_is_not_trusted(self):
+        h = self._harness((0, "public --panic-on\n"))
+        self.assertEqual(h.dispatch({"cmd": "fw_state", "id": 1})["data"]["zone"],
+                         "public")
+        self.assertEqual(H._fwc_check(["firewall-cmd", "--permanent", "--zone",
+                                       "x;id", "--add-rich-rule", ADDR_RULE],
+                                      "")[0], "zone not allowed")
+
+
+class BatchTests(unittest.TestCase):
+    """fw_batch: several validated commands, one consent prompt (#2)."""
+
+    ADDR_RULE2 = "rule family=ipv4 source address=192.168.1.67 drop"
+
+    def _batch(self, h, cmds):
+        return h.dispatch({"cmd": "fw_batch", "id": 1, "cmds": cmds})
+
+    def test_several_removals_ask_once_and_name_what_they_remove(self):
+        h = Harness()
+        cmds = [["firewall-cmd", "--permanent", "--zone", "public",
+                 "--remove-rich-rule", rule]
+                for rule in (ADDR_RULE, self.ADDR_RULE2, MAC_RULE, PORT_RULE)]
+        cmds.append(["firewall-cmd", "--reload"])
+        resp = self._batch(h, cmds)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(len(h.consent_asked), 1)
+        self.assertEqual(h.consent_asked[0][0], "remove a block on an attacker")
+        detail = h.details[0]
+        for shown in ("192.168.1.66", "192.168.1.67", "de:ad:be:ef:00:01"):
+            self.assertIn(shown, detail)
+        # The port rule needs no consent and is not part of the prompt.
+        self.assertNotIn("5353", detail)
+        self.assertEqual(sum(1 for r in h.ran if r[0] == "firewall-cmd"), 5)
+
+    def test_a_refused_batch_runs_nothing(self):
+        h = Harness(consent=False)
+        resp = self._batch(h, [["firewall-cmd", "--permanent", "--zone", "public",
+                                "--remove-rich-rule", ADDR_RULE],
+                               ["firewall-cmd", "--reload"]])
+        self.assertFalse(resp["ok"])
+        self.assertFalse(any(r[0] == "firewall-cmd" for r in h.ran))
+
+    def test_one_bad_command_rejects_the_whole_batch(self):
+        h = Harness()
+        resp = self._batch(h, [["firewall-cmd", "--permanent", "--zone", "public",
+                                "--add-rich-rule", ADDR_RULE],
+                               ["firewall-cmd", "--panic-on"]])
+        self.assertFalse(resp["ok"])
+        self.assertEqual(h.ran, [])
+        self.assertEqual(h.consent_asked, [])
+
+    def test_malformed_batches_are_refused(self):
+        h = Harness()
+        for cmds in (None, [], "firewall-cmd --reload", [["firewall-cmd", "--reload"]] * 300,
+                     [None], [["sh", "-c", "id"]]):
+            self.assertFalse(self._batch(h, cmds)["ok"], repr(cmds)[:60])
+        self.assertEqual(h.ran, [])
+
+
+class PolicyTests(unittest.TestCase):
+    """The policy file and the helper's prompt detail must agree (#2)."""
+
+    def setUp(self):
+        self.policy = (Path(__file__).resolve().parent.parent
+                       / "packaging" / "org.mazeguard.policy").read_text()
+
+    def test_consent_is_never_cached_for_the_session(self):
+        self.assertNotIn("<allow_active>auth_admin_keep", self.policy)
+        self.assertEqual(self.policy.count("<allow_active>auth_admin</allow_active>"), 2)
+
+    def test_every_prompt_names_the_request(self):
+        import re
+        messages = re.findall(r"<message[^>]*>(.*?)</message>", self.policy)
+        self.assertTrue(messages)
+        for message in messages:
+            self.assertIn("$(maze_guard_request)", message)
+
+    def test_the_prompt_text_is_one_bounded_printable_line(self):
+        text = H._prompt_text("unblock 1.2.3.4\n\x1b[31m" + "x" * 500)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\x1b", text)
+        self.assertLessEqual(len(text), 300)
+
+
+class RuleListTests(unittest.TestCase):
+    def test_only_drop_rules_are_listed_as_blocks(self):
+        """The user's own accept rules and forward-ports were listed (and
+        counted) as blocked addresses and ports."""
+        h = Harness()
+        listing = "\n".join([
+            'rule family="ipv4" source address="192.168.1.66" log prefix="MAZE-BLOCK" '
+            'level="info" limit value="3/m" drop',
+            'rule family="ipv4" source address="10.0.0.0/8" accept',
+            'rule source mac="DE:AD:BE:EF:00:01" drop',
+            'rule family="ipv4" port port="22" protocol="tcp" accept',
+            'rule family="ipv4" port port="5353" protocol="udp" drop',
+        ])
+
+        async def run(args, timeout=10.0):
+            h.ran.append(list(args))
+            if args[:2] == ["systemctl", "is-active"]:
+                return H._Completed(0, "active")
+            return H._Completed(0, listing)
+        h._run = run
+        data = h.dispatch({"cmd": "fw_list", "id": 1})["data"]
+        self.assertEqual(data["ips"], ["192.168.1.66"])
+        self.assertEqual(data["macs"], ["de:ad:be:ef:00:01"])
+        self.assertEqual(data["ports_tcp"], [])
+        self.assertEqual(data["ports_udp"], [5353])
+
+    def test_a_cache_entry_expiring_mid_request_is_not_an_error(self):
+        """The cache used to be read twice; expiry in between handed None to
+        dict.update and the request failed as an internal error."""
+        answers = iter([{"ok": True, "data": {"ips": []}}, None])
+        with unittest.mock.patch.object(H, "_fw_cached",
+                                        lambda _k: next(answers)):
+            resp = asyncio.run(H._dispatch({"cmd": "fw_list", "id": 1}, None))
+        self.assertTrue(resp["ok"])
+
 
 class ProcessPrivacyTests(unittest.TestCase):
     """Root reads every command line; a caller gets only its own in full."""
@@ -326,6 +582,22 @@ class ConnectionHardeningTests(unittest.TestCase):
             asyncio.run(H._handle(None, writer))
             self.assertTrue(writer.closed)
             self.assertEqual(len(H._clients), H._MAX_CLIENTS)
+
+    def test_one_process_cannot_take_every_slot(self):
+        """A single process in the maze group used to hold all _MAX_CLIENTS
+        connections, locking the GUI out of the helper (#3)."""
+        writer = self._Writer(0)
+        writer.get_extra_info = lambda _k: None
+        held = [object() for _ in range(H._MAX_PER_PROCESS)]
+        with unittest.mock.patch.object(H, "_clients", list(held)), \
+             unittest.mock.patch.object(H, "_client_pids",
+                                        {id(w): 4242 for w in held}), \
+             unittest.mock.patch.object(H, "_peer_allowed", lambda _w: True), \
+             unittest.mock.patch.object(H, "_peer_cred", lambda _w: (4242, 1000)), \
+             unittest.mock.patch.object(H, "_audit", lambda *_a: None):
+            asyncio.run(H._handle(None, writer))
+            self.assertTrue(writer.closed)
+            self.assertEqual(len(H._clients), H._MAX_PER_PROCESS)
 
     def test_hostile_json_does_not_kill_the_connection(self):
         lines = [b"[" * 50000 + b"\n", b"\xff\xfe\n", b"[1,2,3]\n", b"\"str\"\n",

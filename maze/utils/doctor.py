@@ -304,12 +304,45 @@ async def _check_recon(report: Report, cfg) -> None:
         report.add("Reconnaissance", "probe the gateway", FAIL, str(exc))
 
 
+async def _held_by_live_instance(key: str, client) -> str:
+    """Why this module must not be started by the check, or "" if it may.
+
+    Hostname hiding, fingerprint protection and the service blocker change the
+    system and, when stopped, put back what they recorded as its original
+    state. If a running Maze Guard (or an unrestored crash) is already holding
+    that state, a start/stop here would restore the originals underneath it
+    while its interface keeps saying the protection is active.
+    """
+    from maze.stealth.fingerprint import _STATE_FILE as fingerprint_state
+    from maze.stealth.hostname_hide import _STATE_FILE as hostname_state
+    path = {"fingerprint": fingerprint_state,
+            "hostname": hostname_state}.get(key)
+    if path is not None and path.exists():
+        return (f"not started: {path} exists, so a running Maze Guard (or an "
+                f"unrestored crash) is holding this protection, and stopping "
+                f"it here would undo it. Use the Test button in the interface")
+    if key == "service_blocker" and client is not None:
+        from maze.stealth.service_blocker import _BLOCKED
+        rules = await client.fw_list()
+        live = ({("tcp", p) for p in rules.get("ports_tcp", [])}
+                | {("udp", p) for p in rules.get("ports_udp", [])})
+        if any((proto, port) in live for proto, port, _why in _BLOCKED):
+            return ("not started: drop rules for the service-discovery ports "
+                    "are already installed, and stopping the module here "
+                    "would remove them. Use the Test button in the interface")
+    return ""
+
+
 async def _check_modules(report: Report, cfg, client) -> None:
     """Start every module, run its self-test, then stop it again."""
     from maze.core.engine import MazeEngine
     engine = MazeEngine(cfg, helper=client)
     for key in sorted(engine._modules):
         module = engine._modules[key]
+        held = await _held_by_live_instance(key, client)
+        if held:
+            report.add("Modules", key, SKIP, held)
+            continue
         try:
             await engine._start_module(key)
             if key not in engine._active:

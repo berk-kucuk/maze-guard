@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor
 
-from maze.gui.widgets.common import attach_empty_state, setup_table
+from maze.gui.widgets.common import attach_empty_state, plain_tip, setup_table
 from maze.core.device_intel import (
     DEFAULT_TTL, DeviceIntelCache, describe_progress, export_markdown,
     format_intel, summarize_intel,
@@ -354,7 +354,7 @@ class DeviceListWidget(QWidget):
                 item.setText(text)
 
         vendor = (intel.vendor if intel else "") or (rec.vendor if rec else "")
-        self._table.item(row, _COL_MAC).setToolTip(vendor)
+        self._table.item(row, _COL_MAC).setToolTip(plain_tip(vendor))
         self._paint(row, _COL_INFO, color)
         self._paint(row, _COL_KNOWN, known_color)
 

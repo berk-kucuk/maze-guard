@@ -77,6 +77,34 @@ class FirewallManager:
             self._last_error = f"firewall-cmd {' '.join(args)} failed"
         return ok
 
+    async def _fw_batch(self, cmds: list[list[str]]) -> bool:
+        """Run several firewall-cmd invocations as ONE request to the helper,
+        so one user action needs at most one consent prompt (the policy asks
+        on every request — see packaging/org.mazeguard.policy). True if any
+        command took effect: removals try every spelling a rule may have, and
+        only one of them exists.
+
+        A daemon too old for fw_batch gets the commands one by one."""
+        if not self._has_helper():
+            self._last_error = "privileged helper not connected"
+            return False
+        batch = getattr(self._helper, "fw_batch", None)
+        ok, _results = (await batch([["firewall-cmd"] + c for c in cmds])
+                        if batch else (None, []))
+        self.changed_at = time.monotonic()
+        if ok is None:
+            ok = False
+            for c in cmds:
+                ok |= await self._fw_cmd(c)
+            return ok
+        if not ok:
+            self._last_error = "firewall change failed or was not authorised"
+        return ok
+
+    def _removals(self, rules: list[str]) -> list[list[str]]:
+        return [["--permanent", "--zone", self._zone, "--remove-rich-rule", r]
+                for r in rules]
+
     @staticmethod
     def _family(ip: str) -> str:
         return "ipv6" if ":" in ip and _IPV6_HINT.match(ip) else "ipv4"
@@ -258,23 +286,22 @@ class FirewallManager:
     # ── rules ─────────────────────────────────────────────────────────────
 
     async def flush(self) -> None:
+        """Remove every block — one request, so one consent prompt."""
         if not await self.ensure_init():
             return
         rules = await self._helper.fw_list()
+        wanted: list[str] = []
         for ip in rules.get("ips", []):
-            for rule in (self._ip_rule(ip), self._ip_rule(ip, with_log=False)):
-                await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                    "--remove-rich-rule", rule])
+            wanted += [self._ip_rule(ip), self._ip_rule(ip, with_log=False)]
         for mac in rules.get("macs", []):
-            for rule in (self._mac_rule(mac), self._mac_rule(mac, with_log=False)):
-                await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                    "--remove-rich-rule", rule])
+            wanted += [self._mac_rule(mac), self._mac_rule(mac, with_log=False)]
         for proto_key, proto in [("ports_tcp", "tcp"), ("ports_udp", "udp")]:
             for port in rules.get(proto_key, []):
-                for rule in self._port_rules(port, proto):
-                    await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                        "--remove-rich-rule", rule])
-        await self._fw_cmd(["--reload"])
+                wanted += self._port_rules(port, proto)
+        cmds = self._removals(wanted) + [["--reload"]]
+        # Batches are bounded by the helper; a very long list goes in chunks.
+        for start in range(0, len(cmds), 200):
+            await self._fw_batch(cmds[start:start + 200])
 
     async def block_ip(self, ip: str) -> bool:
         if not await self.ensure_init():
@@ -286,18 +313,27 @@ class FirewallManager:
         return ok
 
     async def unblock_ip(self, ip: str) -> bool:
-        if not await self.ensure_init():
+        return await self.unblock_host(ip)
+
+    async def unblock_host(self, ip: str = "", mac: str = "") -> bool:
+        """Remove the block on an address and/or a hardware address in one
+        request: one consent prompt for what the user sees as one action.
+
+        Rules written before logging was added carry no log clause; both
+        spellings are tried so an old rule is still removable."""
+        if mac and not _MAC_RE.match(mac):
+            self._last_error = f"not a hardware address: {mac!r}"
+            if not ip:
+                return False
+            mac = ""            # still unblock the address
+        if not (ip or mac) or not await self.ensure_init():
             return False
-        # Rules written before logging was added carry no log clause; try both
-        # spellings so an old rule is still removable.
-        ok = await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                 "--remove-rich-rule", self._ip_rule(ip)])
-        ok |= await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                  "--remove-rich-rule",
-                                  self._ip_rule(ip, with_log=False)])
-        if ok:
-            await self._fw_cmd(["--reload"])
-        return ok
+        rules: list[str] = []
+        if ip:
+            rules += [self._ip_rule(ip), self._ip_rule(ip, with_log=False)]
+        if mac:
+            rules += [self._mac_rule(mac), self._mac_rule(mac, with_log=False)]
+        return await self._fw_batch(self._removals(rules) + [["--reload"]])
 
     async def block_mac(self, mac: str) -> bool:
         if not _MAC_RE.match(mac or ""):
@@ -315,16 +351,7 @@ class FirewallManager:
         if not _MAC_RE.match(mac or ""):
             self._last_error = f"not a hardware address: {mac!r}"
             return False
-        if not await self.ensure_init():
-            return False
-        ok = await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                 "--remove-rich-rule", self._mac_rule(mac)])
-        ok |= await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                  "--remove-rich-rule",
-                                  self._mac_rule(mac, with_log=False)])
-        if ok:
-            await self._fw_cmd(["--reload"])
-        return ok
+        return await self.unblock_host(mac=mac)
 
     async def blocked_macs(self) -> list[str]:
         if not self._has_helper():
@@ -379,10 +406,10 @@ class FirewallManager:
         # the wrong zone on any host whose default is something else.
         if not await self.ensure_init():
             return False
-        ok = await self._fw_cmd(["--permanent", "--zone", self._zone,
-                                 "--set-target=default"])
+        # Target and reload together: one request, one consent prompt.
+        ok = await self._fw_batch([["--permanent", "--zone", self._zone,
+                                    "--set-target=default"], ["--reload"]])
         if ok:
-            await self._fw_cmd(["--reload"])
             await self.sync_state()
         return ok
 

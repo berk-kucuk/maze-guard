@@ -98,6 +98,15 @@ async def capture_feed(helper, capture: str, seen: int, what: str) -> Verdict:
 
     stats = await helper.capture_stats() if helper else {}
     packets = int(stats.get("packets", 0) or 0)
+    if stats.get("source") == "service" and not stats.get("connected"):
+        # Capture runs in its own unprivileged service; the helper is up but
+        # nothing is feeding it. Counters left from an earlier connection
+        # must not read as a quiet network.
+        return Verdict(FAIL,
+                       "the packet capture service is not running, so no "
+                       "traffic is being watched — check: journalctl -u "
+                       "maze-guard-capture.service",
+                       [f"{packets} packets processed before it stopped"])
     if not stats:
         return Verdict(WARN,
                        "the capture is attached but nothing has reached this "

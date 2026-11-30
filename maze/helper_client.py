@@ -18,7 +18,7 @@ _LINE_LIMIT = 16 * 1024 * 1024
 # The request vocabulary this GUI expects (maze/helper.py PROTOCOL). A daemon
 # that answers with less — or does not know "version" at all — predates fixes
 # this GUI relies on, and the user is told to restart or reinstall it.
-EXPECTED_PROTOCOL = 2
+EXPECTED_PROTOCOL = 3
 
 
 class HelperClient:
@@ -171,6 +171,20 @@ class HelperClient:
         """
         r = await self._send({"cmd": "fw_cmd", "args": args}, timeout=120.0)
         return bool(r.get("ok"))
+
+    async def fw_batch(self, cmds: list[list[str]]) -> tuple[bool | None, list]:
+        """Run several firewall-cmd invocations under one consent prompt.
+
+        Returns (ok, per-command results). ok is None when the daemon is too
+        old to know fw_batch, so the caller can fall back to one fw_cmd each.
+        The timeout covers a prompt (up to a minute) plus every command.
+        """
+        r = await self._send({"cmd": "fw_batch", "cmds": cmds},
+                             timeout=min(600.0, 90.0 + 20.0 * len(cmds)))
+        if str(r.get("err") or "").startswith("unknown command"):
+            return None, []
+        data = r.get("data")
+        return bool(r.get("ok")), data if isinstance(data, list) else []
 
     async def fw_state(self) -> dict | None:
         """Snapshot of the firewall backend: installed/running/enabled, default

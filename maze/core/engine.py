@@ -672,10 +672,19 @@ class MazeEngine:
         "from" the NAS got the NAS firewalled. Before acting we require the
         kernel's ARP entry for that address (resolved by us, now) to name the
         same machine the scan frames actually came from. A forged source with
-        the attacker's own MAC fails this; a frame MAC we never saw (old
-        helper) is accepted only if the address resolves at all.
+        the attacker's own MAC fails this. With no frame MAC at all there is
+        nothing to compare, and the source is refused.
         """
         import socket
+        macs = {m.lower() for m in frame_macs if m}
+        if not macs:
+            # No frame tied to the source at all: an attack chain built from
+            # detections that carry none (a forged ICMP timestamp plus forged
+            # ARP who-has), or a helper too old to report the Ethernet source.
+            # Accepting "the address resolves" here let any on-link host get a
+            # neighbour of its choosing firewalled and swept (audit F105). The
+            # alert still stands; only the automatic response is withheld.
+            return None
         mac = self._arp_mac(ip)
         if not mac:
             # Make the kernel resolve it: any datagram to the address does.
@@ -688,10 +697,7 @@ class MazeEngine:
             await asyncio.to_thread(_poke)
             await asyncio.sleep(1.0)
             mac = self._arp_mac(ip)
-        if not mac:
-            return None
-        macs = {m.lower() for m in frame_macs if m}
-        if macs and mac not in macs:
+        if not mac or mac not in macs:
             return None
         return mac
 
@@ -729,8 +735,8 @@ class MazeEngine:
         auto_block = bool(getattr(self.cfg, "auto_block", True))
         frame_macs = list(event.data.get("macs") or [])
         spawn(self._do_recon(ip, auto_block=auto_block,
-                                           trigger=event.type.value,
-                                           frame_macs=frame_macs))
+                             trigger=event.type.value,
+                             frame_macs=frame_macs, automatic=True))
 
     async def rescan(self, ip: str) -> None:
         """Re-run recon on demand (Threats tab), bypassing the cooldown."""
@@ -738,7 +744,15 @@ class MazeEngine:
         await self._do_recon(ip, auto_block=False)
 
     async def _do_recon(self, ip: str, auto_block: bool = False,
-                        trigger: str = "", frame_macs: list[str] | None = None) -> None:
+                        trigger: str = "", frame_macs: list[str] | None = None,
+                        automatic: bool = False) -> None:
+        """Respond to a source: block it (if ``auto_block``), then sweep it.
+
+        ``automatic`` marks a response the engine decided on by itself, from a
+        detection. Such a response — the sweep as much as the block — needs the
+        source verified first; only a sweep the user asked for from the Threats
+        tab (``rescan``) goes ahead on the user's say-so.
+        """
         from maze.utils.recon import recon_ip, format_recon
         from maze.protection.dns_leak import _is_private_ip
 
@@ -755,12 +769,11 @@ class MazeEngine:
             log.info(f"active recon/auto-block skipped for public IP {ip} "
                      f"(spoof/reflection guard)")
             return
-        # Block first, ask questions second. Recon is time-boxed but that box
-        # is tens of seconds wide, and the decision to block never depended on
-        # what it finds — the triggering event already established that. Doing
-        # it the other way round meant a confirmed attacker kept scanning for
-        # the whole duration of our sweep of them.
-        if auto_block:
+        # Verify before acting on our own initiative. With auto-block off the
+        # sweep used to run on an unverified source, so forged scans naming a
+        # neighbour still made this machine probe it (audit F105 / #10).
+        verified: str | None = None
+        if automatic or auto_block:
             verified = await self._verified_source_mac(ip, frame_macs or [])
             if verified is None:
                 # Not shown to be real: likely a forged source naming an
@@ -775,6 +788,12 @@ class MazeEngine:
                 except Exception:
                     pass
                 return
+        # Block first, ask questions second. Recon is time-boxed but that box
+        # is tens of seconds wide, and the decision to block never depended on
+        # what it finds — the triggering event already established that. Doing
+        # it the other way round meant a confirmed attacker kept scanning for
+        # the whole duration of our sweep of them.
+        if auto_block:
             now = time.monotonic()
             self._auto_blocks = [t for t in self._auto_blocks
                                  if now - t < _AUTO_BLOCK_WINDOW]
@@ -897,18 +916,32 @@ class MazeEngine:
 
     async def unblock_ip(self, ip: str) -> bool:
         fw = self._fw()
-        ok = await fw.unblock_ip(ip) if fw else False
+        if not fw:
+            return False
+        # Whatever the block installed, the unblock removes. Leaving a MAC
+        # rule behind after the user unblocked an address would be a silent
+        # block with nothing in the interface admitting to it. The MAC the
+        # block recorded wins: mac_for() can name a different one, learned
+        # from unauthenticated ARP, and removing that left the real rule in
+        # place. mac_for() is only the fallback for blocks made before the MAC
+        # was recorded. Address and MAC go to the firewall as ONE request, so
+        # the user answers one consent prompt for one click.
+        att = self.incidents.get(ip)
+        mac = (att.blocked_mac if att and att.blocked_mac else self.mac_for(ip))
+        unblock_host = getattr(fw, "unblock_host", None)
+        if unblock_host is not None:
+            ok = await unblock_host(ip, mac)
+            mac_done = ok
+        else:
+            ok = await fw.unblock_ip(ip)
+            mac_done = bool(ok and mac and await fw.unblock_mac(mac))
         if ok:
             pm = self._modules.get("port_scan")
             if pm is not None:
                 pm.blocked_ips.discard(ip)
             self.incidents.mark_blocked(ip, False)
-            # Whatever the block installed, the unblock removes. Leaving a MAC
-            # rule behind after the user unblocked an address would be a silent
-            # block with nothing in the interface admitting to it.
-            mac = self.mac_for(ip)
-            if mac and fw:
-                await fw.unblock_mac(mac)
+            if mac and mac_done:
+                self.incidents.set_blocked_mac(ip, "")
         return ok
 
     def mac_for(self, ip: str) -> str:
@@ -942,6 +975,7 @@ class MazeEngine:
                       f"{fw.last_error}")
             return False
         self.incidents.add_action(ip, f"hardware address {mac} blocked")
+        self.incidents.set_blocked_mac(ip, mac.lower())
         return True
 
     async def block_port(self, port: int, proto: str = "tcp") -> bool:
@@ -1038,6 +1072,11 @@ class MazeEngine:
 
     async def apply_custom_profile(self, profile_cfg) -> None:
         """Apply a CustomProfileConfig, honouring all of its flags."""
+        # A custom profile is not one of the built-in ones. Without this the
+        # previous built-in choice stayed in ProfileManager.current and kept
+        # deciding rules keyed on it (the new-device popup), whatever the
+        # custom profile is; set directly so no built-in plan is applied.
+        self.profiles.current = Profile.MANUAL
         to_start, block_incoming = self._plan_from_config(profile_cfg)
         await self._apply_plan(to_start, block_incoming,
                                "Custom profile activated",

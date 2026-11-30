@@ -13,6 +13,23 @@ from PyQt6.QtWidgets import (
 from maze.gui.theme import THREAT_COLORS
 
 
+def plain_tip(text: str) -> str:
+    """A tooltip that shows ``text`` exactly as written.
+
+    Qt renders a tooltip as rich text whenever its first line looks like HTML
+    (Qt::mightBeRichText), and these tooltips carry strings an attacker on the
+    network chooses: an access point's SSID, a host's NetBIOS or mDNS name, a
+    service banner, another process's command line. Escaped and wrapped, they
+    are shown as the characters they are instead of as markup that can fake
+    or hide part of the message (audit #12).
+    """
+    import html
+    if not text:
+        return ""
+    return ("<p style='white-space:pre-wrap'>"
+            + html.escape(str(text)).replace("\n", "<br>") + "</p>")
+
+
 def card(title: str = "") -> tuple[QFrame, QVBoxLayout, QLabel]:
     """A surface with an optional small caps title. Returns (frame, body, title)."""
     frame = QFrame()

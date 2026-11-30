@@ -67,6 +67,11 @@ _HOSTILE = {
     EventType.ROGUE_RA, EventType.DNS_SPOOF, EventType.SSL_STRIP,
     EventType.ROGUE_AP,
 }
+# Detections whose "macs" are the Ethernet source addresses of the frames that
+# made them. Only these may vouch for a chain's source: an ARP event's MAC is
+# the sender-hardware field the sender wrote itself, and the other kinds carry
+# none at all.
+_FRAME_MAC_KINDS = {EventType.PORT_SCAN.value, EventType.STEALTH_SCAN.value}
 
 
 @dataclass
@@ -108,8 +113,9 @@ class AnomalyDetector:
         self._routers: dict[str, float] = {}     # IPv6 RA senders
         self._last_alert: dict[tuple, float] = {}
 
-        # src -> {event_type_value: (last_ts, message)}
-        self._hostile: dict[str, dict[str, tuple[float, str]]] = defaultdict(dict)
+        # src -> {event_type_value: (last_ts, message, frame_macs)}
+        self._hostile: dict[str, dict[str, tuple[float, str, tuple[str, ...]]]] = \
+            defaultdict(dict)
         self._chained: dict[str, float] = {}
         self._gw_task: asyncio.Task | None = None
         self._live = False       # whether the packet feed is connected
@@ -272,6 +278,27 @@ class AnomalyDetector:
         src = msg.get("src", "")
         mac = msg.get("mac", "")
         if not src or src in self._whitelist:
+            return
+
+        if msg.get("own"):
+            # Another machine's MAC claiming THIS machine's address: the
+            # helper only forwards these when the MAC is none of ours. Either
+            # an address conflict or someone impersonating us to the gateway
+            # so our traffic goes to them (audit #9). The gateway's own MAC is
+            # exempt: proxy-ARP on client-isolated WiFi answers for everyone.
+            if mac and mac.lower() != self._gw_mac.lower() \
+                    and self._may_alert(("ownclaim", mac.lower())):
+                await self._emit(Event(
+                    type=EventType.ANOMALY, level=ThreatLevel.DANGEROUS,
+                    message=(f"Another device ({mac}) is claiming this "
+                             f"machine's address {src} — an address conflict, "
+                             f"or someone impersonating this machine to "
+                             f"intercept its traffic"),
+                    # No "ip"/"src": the address is ours, not an attacker's,
+                    # and nothing must scan or block it.
+                    data={"mac": mac, "claimed_ip": src,
+                          "technique": "own_address_claim"},
+                ))
             return
 
         # One MAC answering for a growing list of addresses is what a poisoning
@@ -437,24 +464,35 @@ class AnomalyDetector:
             return
         now = time.monotonic()
         seen = self._hostile[src]
-        seen[event.type.value] = (now, event.message)
+        kind = event.type.value
+        frame_macs: tuple[str, ...] = ()
+        if kind in _FRAME_MAC_KINDS:
+            raw = (event.data or {}).get("macs") or []
+            if isinstance(raw, (list, tuple, set)):
+                frame_macs = tuple(str(m).lower() for m in raw if m)
+        seen[kind] = (now, event.message, frame_macs)
         # Forget stages that have aged out of the campaign window.
-        for kind, (ts, _) in list(seen.items()):
+        for old, (ts, _msg, _macs) in list(seen.items()):
             if now - ts > _CORRELATION_WINDOW:
-                del seen[kind]
+                del seen[old]
         if len(seen) < 2:
             return
         if now - self._chained.get(src, 0.0) < _COOLDOWN:
             return
         self._chained[src] = now
         stages = sorted(seen)
+        # The frame sources of the joined scans, if any. The engine compares
+        # them with the kernel's ARP entry before it blocks or sweeps; a chain
+        # with none (only ARP/ICMP/DHCP stages, all forgeable from another
+        # host) is reported but not acted on automatically (audit F105).
+        macs = sorted({m for _ts, _msg, ms in seen.values() for m in ms})
         await self._emit(Event(
             type=EventType.ATTACK_CHAIN, level=ThreatLevel.DANGEROUS,
             message=(f"Coordinated attack from {src}: "
                      f"{len(stages)} distinct techniques "
                      f"({', '.join(s.replace('_', ' ') for s in stages)}) "
                      f"within {_CORRELATION_WINDOW / 60:.0f} minutes"),
-            data={"src": src, "ip": src, "stages": stages,
+            data={"src": src, "ip": src, "stages": stages, "macs": macs,
                   "technique": "multi_stage"},
         ))
 

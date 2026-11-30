@@ -449,6 +449,8 @@ class SettingsView(QWidget):
         if name in self._cfg.known_processes:
             return True
         self._cfg.known_processes.append(name)
+        if name in self._cfg.known_processes_removed:
+            self._cfg.known_processes_removed.remove(name)
         pm = self._engine._modules.get("process")
         if pm:
             pm._known.add(name)
@@ -459,6 +461,12 @@ class SettingsView(QWidget):
     def _remove_process(self, name: str) -> None:
         if name in self._cfg.known_processes:
             self._cfg.known_processes.remove(name)
+        # A removed built-in default must stay removed: load_config() merges
+        # the defaults back in unless they are recorded here (F303).
+        from maze.utils.config import MazeConfig
+        defaults = MazeConfig.__dataclass_fields__["known_processes"].default_factory()
+        if name in defaults and name not in self._cfg.known_processes_removed:
+            self._cfg.known_processes_removed.append(name)
         pm = self._engine._modules.get("process")
         if pm:
             pm._known.discard(name)

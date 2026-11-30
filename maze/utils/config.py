@@ -46,6 +46,10 @@ class MazeConfig:
     # replaced the profile the user picked, on every launch. Opt-in from
     # Settings; the profile chosen in the header is otherwise left alone.
     auto_profile_switch: bool = False
+    # Built-in known_processes the user removed in Settings. New defaults are
+    # merged into existing configs on every load; without this record the
+    # merge put a removed default straight back (audit F303).
+    known_processes_removed: list = field(default_factory=list)
     # Bumped when a default changes in a way existing config files should
     # adopt. load_config() applies the migrations for anything older.
     config_version: int = 3
@@ -163,11 +167,31 @@ def load_config() -> MazeConfig:
                 CustomProfileConfig.from_dict(p) if isinstance(p, dict) else p
                 for p in cfg.custom_profiles
             ]
-            # Merge new default known_processes so existing users pick them up.
+            # A profile naming a custom profile that does not exist cannot be
+            # applied: startup fell back to Home without a word while the
+            # Overview kept naming the missing one (F302). Say so, and store
+            # what really runs.
+            if str(cfg.profile).startswith("custom:"):
+                wanted = str(cfg.profile).split(":", 1)[1]
+                if not any(getattr(p, "name", None) == wanted
+                           for p in cfg.custom_profiles):
+                    from maze.utils.logger import log
+                    log.warning(f"config: profile '{cfg.profile}' names a "
+                                f"custom profile that does not exist; "
+                                f"using the Home profile")
+                    cfg.profile = "home"
+            # Merge new default known_processes so existing users pick them up
+            # — except the ones this user removed (F303).
             defaults = MazeConfig.__dataclass_fields__["known_processes"].default_factory()
-            cfg.known_processes = list(dict.fromkeys(cfg.known_processes + defaults))
-            # Adopt new default threshold if saved value is still the old default (10).
-            if cfg.port_scan_threshold == 10:
+            removed = set(cfg.known_processes_removed or [])
+            cfg.known_processes = list(dict.fromkeys(
+                cfg.known_processes + [d for d in defaults if d not in removed]))
+            # Adopt the new default threshold when the saved value is the OLD
+            # default (10). Only files from before config_version existed can
+            # hold that: every later one was written by code that already
+            # migrated, so a 10 there is the user's own choice and used to be
+            # silently rewritten to 25 at every load (F304).
+            if int(data.get("config_version", 1)) < 2 and cfg.port_scan_threshold == 10:
                 cfg.port_scan_threshold = 25
             # An existing config file means an existing user: they have already
             # made these choices in the interface, and greeting them with a

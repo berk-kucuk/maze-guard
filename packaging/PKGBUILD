@@ -11,8 +11,8 @@
 #   source=("$pkgname-$pkgver.tar.gz::https://github.com/berk-kucuk/maze-guard/archive/refs/tags/v$pkgver.tar.gz")
 
 pkgname=maze-guard
-pkgver=2.20.5
-pkgrel=2
+pkgver=3.0.0
+pkgrel=1
 pkgdesc="Maze Guard — public WiFi security monitor: MITM detection, firewalld integration — for Maze Linux"
 arch=('any')
 url="https://github.com/berk-kucuk/maze-guard"
@@ -32,9 +32,8 @@ depends=(
     'polkit'           # consent prompt before any protection can be turned off
     'systemd'          # runs the privileged helper as a daemon (maze-guard.service)
 )
-makedepends=(
-    'imagemagick'      # resize app icon to multiple sizes during build
-)
+# No makedepends: the icon sizes are pre-rendered (tools/make_logo.py) and
+# installed as they are; imagemagick was listed here but never called.
 optdepends=(
     # Reading the current access point needs ONE of iw, iwgetid or nmcli.
     # iw ships with the kernel's wireless stack and nmcli with NetworkManager,
@@ -60,7 +59,8 @@ package() {
     # them as 644, so the package permanently disagreed with the disk and every
     # `pacman -Qkk` reported a permissions mismatch. Ship the real modes here
     # instead, and let the database be right.
-    chmod 755 "$pkgdir/opt/maze-guard/main.py" "$pkgdir/opt/maze-guard/maze/helper.py"
+    chmod 755 "$pkgdir/opt/maze-guard/main.py" "$pkgdir/opt/maze-guard/maze/helper.py" \
+              "$pkgdir/opt/maze-guard/maze/capture.py"
     [[ -f pyproject.toml   ]] && install -m644 pyproject.toml   "$pkgdir/opt/maze-guard/"
     [[ -f requirements.txt ]] && install -m644 requirements.txt "$pkgdir/opt/maze-guard/"
     [[ -d assets ]] && cp -r assets "$pkgdir/opt/maze-guard/"
@@ -83,6 +83,12 @@ LAUNCHER
     sed -e 's|@PYTHON@|/opt/maze/venv/bin/python3|' \
         -e 's|@HELPER@|/opt/maze-guard/maze/helper.py|' "$_unit" \
         | install -m644 /dev/stdin "$pkgdir/usr/lib/systemd/system/maze-guard.service"
+    # Packet capture runs apart from the root helper, unprivileged (audit #6).
+    _cunit="maze-guard-capture.service"
+    [[ -f "$_cunit" ]] || _cunit="packaging/maze-guard-capture.service"
+    sed -e 's|@PYTHON@|/opt/maze/venv/bin/python3|' \
+        -e 's|@CAPTURE@|/opt/maze-guard/maze/capture.py|' "$_cunit" \
+        | install -m644 /dev/stdin "$pkgdir/usr/lib/systemd/system/maze-guard-capture.service"
 
     # ── polkit: consent for turning protections off ────────────────────────
     # Without this action registered, the helper refuses every destructive
@@ -100,6 +106,7 @@ LAUNCHER
     install -dm755 "$pkgdir/usr/lib/sysusers.d"
     install -m644 /dev/stdin "$pkgdir/usr/lib/sysusers.d/maze-guard.conf" << 'SYSUSERS'
 g maze -
+u maze-capture - "Maze Guard packet capture" - -
 SYSUSERS
 
     # ── .desktop entry (application menu) ──────────────────────────────────
