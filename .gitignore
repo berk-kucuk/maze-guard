@@ -42,3 +42,7 @@ maze.log.*
 
 # Local Arch package build output
 dist-pkg/
+
+# --- Build artifacts, caches and local files ---
+*.pkg.tar.zst
+*.log
